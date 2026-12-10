@@ -7,7 +7,7 @@ description = "B-spline approximations"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/ferro-spline-approx"
 keywords = ["spline", "approximation", "b-spline", "least-squares"]
-categories = ["mathematics", "science", "geometry"]
+categories = ["mathematics", "science"]
 
 [dependencies]
 almost = "0.2.0"
