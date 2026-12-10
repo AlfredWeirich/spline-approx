@@ -1,0 +1,100 @@
+# `spline-approx`
+
+Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `ndarray`.
+
+## Features
+
+- **1-D and N-D smoothing splines** along any chosen array `Axis` via `CubicSmoothingSpline`.
+- **Optional pointwise weights** (`w_i > 0`) and smoothing parameter `smooth` in `[0, 1]`
+  (automatically estimated via the `csaps` trace-ratio heuristic when omitted).
+- **Exact direct edge cases**: `smooth = 1.0` for natural cubic interpolation, `smooth = 0.0` via
+  numerically well-conditioned `O(N)` weighted linear regression.
+- **Fast native solver**: dedicated `O(N)` symmetric pentadiagonal `L D L^T` solver with zero
+  sparse-matrix or thread-pool dependencies (`ndarray`, `num-traits`, `thiserror` only).
+- **Owned, lifetime-free `NdSpline<T>`** (`Send + Sync + 'static`): evaluate at arbitrary query
+  points using binary search + Horner's scheme (`mul_add`) and compute exact polynomial derivatives
+  with `differentiate()`.
+
+## Mathematical Formulation
+
+Given strictly increasing data sites $x_0 < x_1 < \dots < x_{N-1}$, sample values $y_i$, strictly
+positive weights $w_i > 0$, and smoothing parameter $p \in [0, 1]$, `CubicSmoothingSpline`
+computes the natural cubic spline $S$ minimizing:
+
+$$
+p \sum_{i=0}^{N-1} w_i \bigl(y_i - S(x_i)\bigr)^2 + (1 - p) \int_{x_0}^{x_{N-1}} \bigl(S''(t)\bigr)^2 \, dt
+$$
+
+> **Scale note:** For intermediate values `0 < p < 1`, the effective smoothing strength depends on
+> the numerical scale of `x` and `weights`. If you want scale-invariant smoothing without manual
+> tuning, omit `.with_smooth(...)` to use the automatic trace-ratio estimate.
+
+## Quickstart
+
+### 1-D Smoothing
+```rust
+use spline_approx::CubicSmoothingSpline;
+
+fn main() -> spline_approx::Result<()> {
+    let x = vec![0.0_f64, 1.0, 2.0, 3.0, 4.0];
+    let y = vec![0.0_f64, 0.9, 1.8, 3.1, 3.9];
+
+    let fitted = CubicSmoothingSpline::new(&x, &y)
+        .with_smooth(0.85)
+        .build()?;
+
+    let xi = vec![0.5, 1.5, 2.5, 3.5];
+    let yi = fitted.approximate(&xi)?;
+    println!("Smoothed values: {yi:?}");
+    Ok(())
+}
+```
+
+### Multi-Dimensional Fitting & Owned `NdSpline`
+```rust
+use ndarray::{array, Array2, Axis};
+use spline_approx::{CubicSmoothingSpline, NdSpline};
+
+fn fit_curves() -> spline_approx::Result<NdSpline<f64>> {
+    let x = array![0.0, 1.0, 2.0, 3.0];
+    let y = Array2::from_shape_vec(
+        (4, 2),
+        vec![
+            0.0, 1.0,
+            1.0, 2.0,
+            4.0, 5.0,
+            9.0, 10.0,
+        ],
+    )
+    .unwrap();
+
+    let built = CubicSmoothingSpline::new(&x, &y)
+        .with_axis(Axis(0))
+        .with_smooth(1.0)
+        .build()?;
+
+    Ok(built.into_spline().unwrap())
+}
+
+fn main() -> spline_approx::Result<()> {
+    let spline = fit_curves()?;
+    let first_deriv = spline.differentiate();
+    let dy = first_deriv.approximate(&[1.5]);
+    println!("First derivative at x=1.5: {dy:?}");
+    Ok(())
+}
+```
+
+## References
+
+- Carl de Boor, *A Practical Guide to Splines*, Springer (smoothing spline formulation `SMOOTH`).
+- `csaps` (Cubic Spline Approximation) trace-ratio smoothing heuristic.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 (`LICENSE-APACHE` or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license (`LICENSE-MIT` or <http://opensource.org/licenses/MIT>)
+
+at your option.

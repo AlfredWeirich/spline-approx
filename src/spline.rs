@@ -1,0 +1,320 @@
+//! Compact piecewise-polynomial spline representation (`PP-form`) and evaluation.
+
+use std::cmp::Ordering;
+
+use ndarray::{ArcArray1, Array2, ArrayView1, ArrayView2, AsArray, Ix1};
+use num_traits::MulAdd;
+
+use crate::error::{Result, SplineError};
+use crate::traits::Real;
+
+/// A piecewise-polynomial spline in 1-D with possibly multi-dimensional values.
+///
+/// `NdSpline<T>` owns its breakpoints (shared cheaply via [`ArcArray1`]) and polynomial
+/// coefficient matrix, so it is `Send + Sync + 'static` and independent of the lifetime
+/// of the original input arrays.
+///
+/// ### Coefficient Storage Layout
+/// For `pieces = breaks.len() - 1` intervals and polynomial `order` (for example `4` for cubic),
+/// `coeffs` has shape `(ndim, order * pieces)`. Columns are grouped by descending powers of the
+/// local coordinate `t = x - breaks[i]` within piece `i`:
+///
+/// ```text
+/// [p^(order-1) | p^(order-2) | ... | p^1 | p^0]   (each block has `pieces` columns)
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct NdSpline<T: Real> {
+    ndim: usize,
+    order: usize,
+    pieces: usize,
+    breaks: ArcArray1<T>,
+    coeffs: Array2<T>,
+}
+
+impl<T: Real> NdSpline<T> {
+    /// Constructs a validated [`NdSpline`] from breakpoints and a coefficient matrix.
+    ///
+    /// # Arguments
+    /// - `breaks`: strictly increasing finite breakpoints `x_0 < x_1 < ... < x_N` (`N >= 1`).
+    /// - `coeffs`: dense matrix of shape `(ndim, order * pieces)` with finite entries, where
+    ///   `pieces = breaks.len() - 1` and `order >= 1`.
+    ///
+    /// # Errors
+    /// Returns an error if:
+    /// - `breaks` has fewer than 2 points ([`SplineError::TooFewPoints`]),
+    /// - `breaks` or `coeffs` contain non-finite values ([`SplineError::NonFiniteInput`]),
+    /// - `breaks` are not strictly increasing ([`SplineError::NonMonotonicSites`]) or have
+    ///   unrepresentable spacing ([`SplineError::InvalidSiteSpacing`]),
+    /// - `coeffs.ncols()` is `0` or not a multiple of `pieces` ([`SplineError::InvalidCoefficients`]).
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::{array, Array2};
+    /// use spline_approx::NdSpline;
+    ///
+    /// let breaks = array![0.0_f64, 1.0, 2.0];
+    /// // Linear spline y = 2*x across 2 pieces: [slope | intercept]
+    /// let coeffs = array![[2.0, 2.0, 0.0, 2.0]];
+    /// let spline = NdSpline::try_new(&breaks, coeffs)?;
+    /// let vals = spline.approximate(&array![0.5, 1.5]);
+    /// assert!((vals[[0, 0]] - 1.0).abs() < 1e-12);
+    /// assert!((vals[[0, 1]] - 3.0).abs() < 1e-12);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn try_new<'a, B>(breaks: B, coeffs: Array2<T>) -> Result<Self>
+    where
+        T: 'a,
+        B: AsArray<'a, T, Ix1>,
+    {
+        let breaks_view = breaks.into();
+        if breaks_view.len() < 2 {
+            return Err(SplineError::TooFewPoints {
+                actual: breaks_view.len(),
+                minimum: 2,
+            });
+        }
+        validate_data_sites(breaks_view)?;
+
+        if !coeffs.iter().all(|v| v.is_finite()) {
+            return Err(SplineError::NonFiniteInput { field: "coeffs" });
+        }
+
+        let pieces = breaks_view.len() - 1;
+        let cols = coeffs.ncols();
+        #[allow(clippy::manual_is_multiple_of)]
+        if cols == 0 || cols % pieces != 0 {
+            return Err(SplineError::InvalidCoefficients { cols, pieces });
+        }
+
+        Ok(Self {
+            ndim: coeffs.nrows(),
+            order: cols / pieces,
+            pieces,
+            breaks: breaks_view.to_owned().into_shared(),
+            coeffs,
+        })
+    }
+
+    /// Constructs an [`NdSpline`] from breakpoints and coefficients, panicking if invalid.
+    ///
+    /// Prefer [`NdSpline::try_new`] when handling untrusted or dynamic inputs.
+    ///
+    /// # Panics
+    /// Panics if [`NdSpline::try_new`] returns an error (e.g. fewer than 2 breakpoints,
+    /// non-monotonic/non-finite breakpoints, or incompatible coefficient dimensions).
+    #[must_use]
+    pub fn new<'a, B>(breaks: B, coeffs: Array2<T>) -> Self
+    where
+        T: 'a,
+        B: AsArray<'a, T, Ix1>,
+    {
+        Self::try_new(breaks, coeffs).expect("invalid NdSpline breaks or coefficients")
+    }
+
+    /// Internal constructor used after fitting or differentiation where invariants are guaranteed.
+    pub(crate) fn from_parts_unchecked(breaks: ArcArray1<T>, coeffs: Array2<T>) -> Self {
+        let pieces = breaks.len() - 1;
+        let cols = coeffs.ncols();
+        Self {
+            ndim: coeffs.nrows(),
+            order: cols / pieces,
+            pieces,
+            breaks,
+            coeffs,
+        }
+    }
+
+    /// Returns the first derivative spline of `self`.
+    ///
+    /// If the original spline has polynomial `order >= 2` (e.g. `4` for cubic), the returned
+    /// spline has order `order - 1` and shares the underlying breakpoint buffer in `O(1)`.
+    /// For constant splines (`order <= 1`), an order-`1` zero spline is returned without panicking.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let x = array![0.0_f64, 1.0, 2.0, 3.0];
+    /// let y = array![0.0_f64, 1.0, 4.0, 9.0]; // y = x^2
+    /// let spline = CubicSmoothingSpline::new(&x, &y)
+    ///     .with_smooth(1.0)
+    ///     .build()?
+    ///     .into_spline()
+    ///     .unwrap();
+    /// let deriv1 = spline.differentiate();
+    /// let deriv2 = deriv1.differentiate();
+    /// assert_eq!(deriv1.order(), 3);
+    /// assert_eq!(deriv2.order(), 2);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    #[must_use]
+    pub fn differentiate(&self) -> Self {
+        if self.order <= 1 {
+            return Self::from_parts_unchecked(
+                self.breaks.clone(),
+                Array2::<T>::zeros((self.ndim, self.pieces)),
+            );
+        }
+
+        let mut dc = Array2::<T>::zeros((self.ndim, (self.order - 1) * self.pieces));
+
+        // Scale each power block `r` (0..order-1) by its polynomial degree `(order - 1 - r)`.
+        for r in 0..(self.order - 1) {
+            let factor = T::from_usize(self.order - 1 - r);
+            let src = self
+                .coeffs
+                .slice(ndarray::s![.., r * self.pieces..(r + 1) * self.pieces]);
+            let mut dst = dc.slice_mut(ndarray::s![.., r * self.pieces..(r + 1) * self.pieces]);
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s * factor;
+            }
+        }
+
+        Self::from_parts_unchecked(self.breaks.clone(), dc)
+    }
+
+    /// Returns the number of output value dimensions (`coeffs.nrows()`).
+    #[must_use]
+    pub fn ndim(&self) -> usize {
+        self.ndim
+    }
+
+    /// Returns the polynomial order (e.g. `4` for cubic, `3` for quadratic).
+    #[must_use]
+    pub fn order(&self) -> usize {
+        self.order
+    }
+
+    /// Returns the number of polynomial pieces (`breaks.len() - 1`).
+    #[must_use]
+    pub fn pieces(&self) -> usize {
+        self.pieces
+    }
+
+    /// Returns a read-only view of the breakpoint grid.
+    #[must_use]
+    pub fn breaks(&self) -> ArrayView1<'_, T> {
+        self.breaks.view()
+    }
+
+    /// Returns a read-only view of the `(ndim, order * pieces)` coefficient matrix.
+    #[must_use]
+    pub fn coeffs(&self) -> ArrayView2<'_, T> {
+        self.coeffs.view()
+    }
+
+    /// Evaluates the spline at each coordinate in `xi`.
+    ///
+    /// Piece selection uses binary search with a monotonicity hint (so sorted queries run in
+    /// `O(M)` and arbitrary queries in `O(M log pieces)`), followed by Horner evaluation using
+    /// fused multiply-add ([`MulAdd::mul_add`]). Points outside `[breaks[0], breaks[pieces]]` are
+    /// extrapolated using the boundary piece, empty `xi` yields shape `(ndim, 0)`, and `NaN`
+    /// queries yield `NaN` in the corresponding output column without panicking.
+    ///
+    /// # Arguments
+    /// - `xi`: 1-D array or slice of evaluation coordinates.
+    ///
+    /// # Returns
+    /// Dense `Array2<T>` of shape `(ndim, xi.len())`.
+    #[must_use]
+    pub fn approximate<'xi, X>(&self, xi: X) -> Array2<T>
+    where
+        T: 'xi,
+        X: AsArray<'xi, T>,
+    {
+        let xi_view = xi.into();
+        let mut values = Array2::<T>::zeros((self.ndim, xi_view.len()));
+
+        if xi_view.is_empty() || self.pieces == 0 || self.order == 0 {
+            return values;
+        }
+
+        let breaks = self.breaks.view();
+        let mut hint = 0usize;
+
+        for (col, &x) in xi_view.iter().enumerate() {
+            if x.is_nan() {
+                for d in 0..self.ndim {
+                    values[[d, col]] = T::nan();
+                }
+                continue;
+            }
+
+            let idx = if hint < self.pieces
+                && (hint == 0 || x >= breaks[hint])
+                && (hint + 1 == self.pieces || x < breaks[hint + 1])
+            {
+                hint
+            } else {
+                find_piece(breaks, self.pieces, x)
+            };
+            hint = idx;
+
+            let t = x - breaks[idx];
+            for d in 0..self.ndim {
+                let mut acc = self.coeffs[[d, idx]];
+                for r in 1..self.order {
+                    acc = MulAdd::mul_add(acc, t, self.coeffs[[d, r * self.pieces + idx]]);
+                }
+                values[[d, col]] = acc;
+            }
+        }
+
+        values
+    }
+}
+
+/// Binary search for the piece index `idx` in `0..pieces` containing non-`NaN` coordinate `x`.
+#[inline]
+fn find_piece<T: Real>(breaks: ArrayView1<'_, T>, pieces: usize, x: T) -> usize {
+    let mut lo = 0usize;
+    let mut hi = pieces - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if breaks[mid + 1] <= x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Validates that data sites `x` are finite, strictly increasing, and safely representable.
+///
+/// # Errors
+/// Returns [`SplineError::NonFiniteInput`], [`SplineError::NonMonotonicSites`], or
+/// [`SplineError::InvalidSiteSpacing`] if any condition fails.
+pub(crate) fn validate_data_sites<T: Real>(x: ArrayView1<'_, T>) -> Result<()> {
+    if !x.iter().all(|v| v.is_finite()) {
+        return Err(SplineError::NonFiniteInput { field: "x" });
+    }
+
+    for w in x.windows(2) {
+        let e1 = w[0];
+        let e2 = w[1];
+        if e2.partial_cmp(&e1) != Some(Ordering::Greater) {
+            return Err(SplineError::NonMonotonicSites);
+        }
+
+        let dx = e2 - e1;
+        let scale = e1.abs().max(e2.abs());
+        if scale > T::zero() && dx <= T::epsilon() * scale {
+            return Err(SplineError::NonMonotonicSites);
+        }
+
+        let odx = T::one() / dx;
+        let odx2 = odx * odx;
+        if !(dx.is_finite()
+            && dx > T::zero()
+            && odx.is_finite()
+            && odx2.is_finite()
+            && odx2 > T::zero())
+        {
+            return Err(SplineError::InvalidSiteSpacing);
+        }
+    }
+
+    Ok(())
+}

@@ -1,18 +1,17 @@
 [package]
 name = "spline-approx"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.85"
 
-description = "B-spline approximations" 
+description = "Natural cubic smoothing splines (piecewise polynomial / PP-form) with ndarray"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/ferro-spline-approx"
-keywords = ["spline", "approximation", "b-spline", "least-squares"]
+keywords = ["spline", "smoothing-spline", "approximation", "interpolation", "least-squares"]
 categories = ["mathematics", "science"]
 
 [dependencies]
-almost = "0.2.0"
 ndarray = "0.17"
 num-traits = "0.2.19"
-sprs = { version = "0.11", default-features = false }
-sprs-ldl = "0.10.0"
 thiserror = "2.0"
