@@ -10,20 +10,20 @@
 //!
 //! ## Mathematical Formulation
 //!
-//! Given strictly increasing sites $x_0 < x_1 < \dots < x_{N-1}$, sample values $y_i$, strictly
-//! positive weights $w_i > 0$, and a smoothing parameter $p \in [0, 1]$,
-//! [`CubicSmoothingSpline`] computes the natural cubic spline $S$ minimizing:
+//! Given strictly increasing sites *x*<sub>0</sub> < *x*<sub>1</sub> < … < *x*<sub>*N*−1</sub>,
+//! sample values *y*<sub>*i*</sub>, strictly positive weights *w*<sub>*i*</sub> > 0, and a smoothing
+//! parameter *p* ∈ [0, 1], [`CubicSmoothingSpline`] computes the natural cubic spline *S* minimizing:
 //!
-//! $$
-//! p \sum_{i=0}^{N-1} w_i \, \bigl(y_i - S(x_i)\bigr)^2 \;+\; (1 - p) \int_{x_0}^{x_{N-1}} \bigl(S''(t)\bigr)^2 \, dt
-//! $$
+//! ```text
+//! p · ∑ (i = 0..N-1) w_i · (y_i - S(x_i))²  +  (1 - p) · ∫[x_0 .. x_{N-1}] (S''(t))² dt
+//! ```
 //!
-//! - `smooth = 1.0` yields exact natural cubic spline interpolation ($S(x_i) = y_i$, $S''(x_0) = S''(x_{N-1}) = 0$).
+//! - `smooth = 1.0` yields exact natural cubic spline interpolation (`S(x_i) = y_i`, `S''(x_0) = S''(x_{N-1}) = 0`).
 //! - `smooth = 0.0` yields weighted linear least-squares regression (solved directly in `O(N)`).
-//! - Omitting `smooth` selects $p$ automatically via the `csaps` trace-ratio heuristic.
+//! - Omitting `smooth` selects *p* automatically via the `csaps` trace-ratio heuristic.
 //!
 //! Internally, the tridiagonal/pentadiagonal normal equations are solved in `O(N)` time using a
-//! dedicated symmetric pentadiagonal $LDL^T$ factorization with no external sparse-matrix crates.
+//! dedicated symmetric pentadiagonal `L D L^T` factorization with no external sparse-matrix crates.
 //!
 //! > **Note on scale:** For `0 < smooth < 1`, the balance between data fidelity and curvature
 //! > penalty depends on the numerical scale of `x` and `weights`.

@@ -2,6 +2,8 @@
 
 Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `ndarray`.
 
+![Spline smoothing demo](https://raw.githubusercontent.com/AlfredWeirich/ferro-spline-approx/v0.3.0/assets/SplineDemo.gif)
+
 ## Features
 
 - **1-D and N-D smoothing splines** along any chosen array `Axis` via `CubicSmoothingSpline`.
@@ -17,13 +19,13 @@ Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `n
 
 ## Mathematical Formulation
 
-Given strictly increasing data sites $x_0 < x_1 < \dots < x_{N-1}$, sample values $y_i$, strictly
-positive weights $w_i > 0$, and smoothing parameter $p \in [0, 1]$, `CubicSmoothingSpline`
-computes the natural cubic spline $S$ minimizing:
+Given strictly increasing data sites *x*<sub>0</sub> < *x*<sub>1</sub> < … < *x*<sub>*N*−1</sub>,
+sample values *y*<sub>*i*</sub>, strictly positive weights *w*<sub>*i*</sub> > 0, and smoothing
+parameter *p* ∈ [0, 1], `CubicSmoothingSpline` computes the natural cubic spline *S* minimizing:
 
-$$
-p \sum_{i=0}^{N-1} w_i \bigl(y_i - S(x_i)\bigr)^2 + (1 - p) \int_{x_0}^{x_{N-1}} \bigl(S''(t)\bigr)^2 \, dt
-$$
+```text
+p · ∑ (i = 0..N-1) w_i · (y_i - S(x_i))²  +  (1 - p) · ∫[x_0 .. x_{N-1}] (S''(t))² dt
+```
 
 > **Scale note:** For intermediate values `0 < p < 1`, the effective smoothing strength depends on
 > the numerical scale of `x` and `weights`. If you want scale-invariant smoothing without manual
