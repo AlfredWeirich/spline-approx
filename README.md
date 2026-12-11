@@ -2,7 +2,7 @@
 
 Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `ndarray`.
 
-![Spline smoothing demo](https://raw.githubusercontent.com/AlfredWeirich/ferro-spline-approx/v0.3.0/assets/SplineDemo.gif)
+![Spline smoothing demo](https://raw.githubusercontent.com/AlfredWeirich/ferro-spline-approx/v0.3.1/assets/SplineDemo.gif)
 
 ## Features
 
