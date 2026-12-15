@@ -12,6 +12,9 @@ Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `n
 ## Features
 
 - **1-D and N-D smoothing splines** along any chosen array `Axis` via `CubicSmoothingSpline`.
+- **2-D surface & N-D rectilinear grid smoothing** (`z = S(x, y)`, `v = S(x, y, z)`, …) via
+  `GridCubicSmoothingSpline` and owned `GridSpline<T, D>`, supporting per-axis smoothing, per-axis
+  weights, zero-allocation 2-D `eval_point`, and exact partial derivatives (`differentiate_axis`).
 - **Optional pointwise weights** (`w_i > 0`) and smoothing parameter `smooth` in `[0, 1]`
   (automatically estimated via the `csaps` trace-ratio heuristic when omitted).
 - **Exact direct edge cases**: `smooth = 1.0` for natural cubic interpolation, `smooth = 0.0` via
@@ -89,6 +92,31 @@ fn main() -> spline_approx::Result<()> {
 }
 ```
 
+### 2-D Surface / N-D Grid Smoothing
+```rust
+use ndarray::{Array1, Array2, Axis};
+use spline_approx::GridCubicSmoothingSpline;
+
+fn main() -> spline_approx::Result<()> {
+    let x = Array1::linspace(-2.0_f64, 2.0, 12);
+    let y = Array1::linspace(-2.0_f64, 2.0, 14);
+    let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| {
+        (-0.4 * (x[i] * x[i] + y[j] * y[j])).exp()
+    });
+
+    let surface = GridCubicSmoothingSpline::new([&x, &y], &z)
+        .with_smooth(0.85)
+        .fit()?;
+
+    let xi = Array1::linspace(-2.0_f64, 2.0, 40);
+    let yi = Array1::linspace(-2.0_f64, 2.0, 40);
+    let zi = surface.eval_2d(&xi, &yi)?;
+    let dz_dx = surface.differentiate_axis(Axis(0))?.eval_point(0.5, -0.5)?;
+    println!("Grid shape: {:?}, ∂S/∂x(0.5, -0.5) = {dz_dx:.4}", zi.shape());
+    Ok(())
+}
+```
+
 ## Examples
 
 Interactive and static plotting examples live in the dedicated `spline-approx-examples` workspace
@@ -101,6 +129,7 @@ crate (`examples/`, powered by [`cartesius`](https://crates.io/crates/cartesius)
 | `weighted_and_outliers` | Unweighted vs. inverse-variance weighted (`w = 1/σ²`) fit with `±σ` error bars and pointwise residuals | `cargo run -p spline-approx-examples --bin weighted_and_outliers` |
 | `derivatives` | Exact `S(x)`, `S'(x)`, and `S''(x)` compared against analytical derivatives (showing natural BCs `S'' = 0`) | `cargo run -p spline-approx-examples --bin derivatives` |
 | `multidim_curves` | Simultaneous 3-channel fitting and 2-D parametric trajectory `(x(t), y(t))` along `Axis(0)` | `cargo run -p spline-approx-examples --bin multidim_curves` |
+| `grid_surface_3d` | 2×2 rotatable 3-D surface comparison (`Surface3D` + `Series3D`) for `GridCubicSmoothingSpline` and `∂S/∂x` | `cargo run -p spline-approx-examples --bin grid_surface_3d` |
 | `interactive_smoothing` | Interactive slider (`smooth` in `[0, 1]`) updating `S(x)` and `S'(x)` in real time | `cargo run -p spline-approx-examples --bin interactive_smoothing` |
 
 ## References

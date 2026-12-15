@@ -6,6 +6,9 @@
 //! - [`NdSpline`]: a lifetime-free, owned (`Send + Sync + 'static`) piecewise-polynomial spline
 //!   supporting fast 1-D ([`NdSpline::eval_1d`]) and N-D ([`NdSpline::approximate`],
 //!   [`NdSpline::try_approximate`]) evaluation and exact polynomial differentiation,
+//! - [`GridCubicSmoothingSpline`] and [`GridSpline`]: tensor-product natural cubic smoothing
+//!   splines on 2-D surfaces (`z = S(x, y)`), 3-D volumes (`v = S(x, y, z)`), and general N-D
+//!   rectilinear grids with per-axis smoothing, per-axis weights, and exact partial derivatives,
 //! - [`SplineError`] (also aliased as [`CsapsError`]): structured error reporting for validation,
 //!   reshaping, and numerical solver failures.
 //!
@@ -75,17 +78,45 @@
 //! assert_eq!(dy.shape(), &[2, 1]);
 //! # Ok::<(), spline_approx::SplineError>(())
 //! ```
+//!
+//! ### 2-D Surface / N-D Rectilinear Grid Smoothing
+//! ```
+//! use ndarray::{Array1, Array2, Axis};
+//! use spline_approx::GridCubicSmoothingSpline;
+//!
+//! let x = Array1::linspace(-2.0_f64, 2.0, 12);
+//! let y = Array1::linspace(-2.0_f64, 2.0, 14);
+//! let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| {
+//!     (-0.4 * (x[i] * x[i] + y[j] * y[j])).exp()
+//! });
+//!
+//! let surface = GridCubicSmoothingSpline::new([&x, &y], &z)
+//!     .with_smooth(0.85)
+//!     .fit()?;
+//!
+//! let xi = Array1::linspace(-2.0_f64, 2.0, 40);
+//! let yi = Array1::linspace(-2.0_f64, 2.0, 40);
+//! let zi = surface.eval_2d(&xi, &yi)?;
+//! assert_eq!(zi.shape(), &[40, 40]);
+//!
+//! let dz_dx = surface.differentiate_axis(Axis(0))?;
+//! let slope_at_origin = dz_dx.eval_point(0.0, 0.0)?;
+//! assert!(slope_at_origin.abs() < 1e-10);
+//! # Ok::<(), spline_approx::SplineError>(())
+//! ```
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![cfg_attr(not(test), deny(clippy::panic))]
 
 mod error;
+mod grid;
 mod linalg;
 mod smoothing;
 mod spline;
 mod traits;
 
 pub use crate::error::{CsapsError, Result, SplineError};
+pub use crate::grid::{GridCubicSmoothingSpline, GridSpline};
 pub use crate::smoothing::CubicSmoothingSpline;
 pub use crate::spline::NdSpline;
 pub use crate::traits::Real;
@@ -655,6 +686,258 @@ mod tests {
             NdSpline::try_new(&breaks_ok, coeffs_bad_cols),
             Err(SplineError::InvalidCoefficients { cols: 5, pieces: 2 })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_grid_2d_and_3d_tensor_product_equivalence() -> Result<()> {
+        use ndarray::{Ix2, Ix3};
+
+        assert_send_sync_static::<GridSpline<f64, Ix2>>();
+        assert_send_sync_static::<GridSpline<f32, Ix3>>();
+
+        // 2-D non-uniform grid with distinct per-axis smooth and per-axis weights.
+        let x0 = array![0.0_f64, 0.6, 1.5, 2.3, 3.4, 4.5];
+        let x1 = array![-1.0_f64, -0.2, 0.5, 1.4, 2.2];
+        let w0 = array![1.0_f64, 2.0, 0.5, 1.5, 3.0, 1.0];
+        let w1 = array![2.0_f64, 1.0, 1.5, 0.8, 2.5];
+
+        let z = Array2::from_shape_fn((x0.len(), x1.len()), |(i, j)| {
+            (0.8 * x0[i]).sin() * (0.6 * x1[j]).cos() + 0.2 * x0[i] * x1[j]
+        });
+
+        let xi0 = Array1::linspace(-0.2_f64, 4.7, 13);
+        let xi1 = Array1::linspace(-1.2_f64, 2.4, 11);
+
+        let built_grid = GridCubicSmoothingSpline::new([&x0, &x1], &z)
+            .with_weights([&w0, &w1])
+            .with_per_axis_smooth([Some(0.65), Some(0.85)])
+            .build()?;
+
+        assert_eq!(built_grid.try_smooth()?, &[0.65, 0.85]);
+        let grid_sp = built_grid.try_spline()?;
+        assert_eq!(grid_sp.ndim(), 2);
+        assert_eq!(grid_sp.orders(), &[4, 4]);
+        assert_eq!(grid_sp.pieces(), &[5, 4]);
+
+        let zi_grid = grid_sp.eval_2d(&xi0, &xi1)?;
+        let zi_builder = built_grid.approximate([&xi0, &xi1])?;
+
+        // Manual sequential 1-D fits along Axis(0) then Axis(1).
+        let step0 = CubicSmoothingSpline::new(&x0, &z)
+            .with_axis(Axis(0))
+            .with_weights(&w0)
+            .with_smooth(0.65)
+            .build()?
+            .approximate(&xi0)?;
+        let expected_2d = CubicSmoothingSpline::new(&x1, &step0)
+            .with_axis(Axis(1))
+            .with_weights(&w1)
+            .with_smooth(0.85)
+            .build()?
+            .approximate(&xi1)?;
+
+        for i in 0..xi0.len() {
+            for j in 0..xi1.len() {
+                assert_close(zi_grid[[i, j]], expected_2d[[i, j]], 1e-11, "2D grid vs 1D");
+                assert_close(
+                    zi_builder[[i, j]],
+                    zi_grid[[i, j]],
+                    1e-12,
+                    "builder vs spline",
+                );
+                let pt = grid_sp.eval_point(xi0[i], xi1[j])?;
+                assert_close(pt, zi_grid[[i, j]], 1e-12, "eval_point vs eval_2d");
+            }
+        }
+
+        // 3-D volume (5 x 4 x 6) with auto-smooth + single-axis override.
+        let vx = Array1::linspace(0.0_f64, 2.0, 5);
+        let vy = Array1::linspace(-1.0_f64, 1.0, 4);
+        let vz = Array1::linspace(1.0_f64, 4.0, 6);
+        let vol = Array3::from_shape_fn((vx.len(), vy.len(), vz.len()), |(i, j, k)| {
+            vx[i].powi(2) - 0.5 * vy[j] + (0.7 * vz[k]).sin()
+        });
+
+        let vol_built = GridCubicSmoothingSpline::new([&vx, &vy, &vz], &vol)
+            .with_axis_smooth(Axis(1), 0.75)
+            .build()?;
+        let p_vec = vol_built.try_smooth()?;
+        assert_eq!(p_vec.len(), 3);
+        assert_close(p_vec[1], 0.75, 1e-12, "3D axis 1 smooth override");
+
+        let qx = Array1::linspace(0.2_f64, 1.8, 4);
+        let qy = Array1::linspace(-0.8_f64, 0.8, 3);
+        let qz = Array1::linspace(1.5_f64, 3.5, 5);
+
+        let vol_eval = vol_built.approximate([&qx, &qy, &qz])?;
+        let s0 = CubicSmoothingSpline::new(&vx, &vol)
+            .with_axis(Axis(0))
+            .build()?
+            .approximate(&qx)?;
+        let s1 = CubicSmoothingSpline::new(&vy, &s0)
+            .with_axis(Axis(1))
+            .with_smooth(0.75)
+            .build()?
+            .approximate(&qy)?;
+        let s2 = CubicSmoothingSpline::new(&vz, &s1)
+            .with_axis(Axis(2))
+            .build()?
+            .approximate(&qz)?;
+
+        for i in 0..qx.len() {
+            for j in 0..qy.len() {
+                for k in 0..qz.len() {
+                    assert_close(
+                        vol_eval[[i, j, k]],
+                        s2[[i, j, k]],
+                        1e-11,
+                        "3D volume tensor product",
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_grid_interpolation_bilinear_and_partial_derivatives() -> Result<()> {
+        let x = Array1::linspace(-2.0_f64, 2.0, 17);
+        let y = Array1::linspace(-1.5_f64, 1.5, 15);
+
+        // Smooth surface z = sin(x) * cos(y)
+        let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| x[i].sin() * y[j].cos());
+        let sp = GridCubicSmoothingSpline::new([&x, &y], &z)
+            .with_smooth(1.0)
+            .fit()?;
+
+        // Exact interpolation at grid nodes.
+        let at_nodes = sp.eval_2d(&x, &y)?;
+        for i in 0..x.len() {
+            for j in 0..y.len() {
+                assert_close(at_nodes[[i, j]], z[[i, j]], 1e-11, "2D node interpolation");
+            }
+        }
+
+        // Partial derivatives: dz/dx = cos(x)*cos(y), dz/dy = -sin(x)*sin(y),
+        // and mixed partial commutativity d^2 z / (dx dy) == d^2 z / (dy dx).
+        let dz_dx = sp.differentiate_axis(Axis(0))?;
+        let dz_dy = sp.differentiate_axis(Axis(1))?;
+        let d2_xy = dz_dx.differentiate_axis(Axis(1))?;
+        let d2_yx = dz_dy.differentiate_axis(Axis(0))?;
+
+        for &(qx, qy) in &[(-0.7_f64, 0.4_f64), (0.0, 0.0), (0.85, -0.6)] {
+            assert_close(
+                dz_dx.eval_point(qx, qy)?,
+                qx.cos() * qy.cos(),
+                2e-4,
+                "dz/dx analytical",
+            );
+            assert_close(
+                dz_dy.eval_point(qx, qy)?,
+                -qx.sin() * qy.sin(),
+                2e-4,
+                "dz/dy analytical",
+            );
+            assert_close(
+                d2_xy.eval_point(qx, qy)?,
+                d2_yx.eval_point(qx, qy)?,
+                1e-11,
+                "Clairaut mixed partials",
+            );
+        }
+
+        // Exact bilinear reproduction for smooth = 0.0: z = 2.5*x - 1.5*y + 0.8*x*y + 3.0
+        let z_bilin = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| {
+            2.5 * x[i] - 1.5 * y[j] + 0.8 * x[i] * y[j] + 3.0
+        });
+        let sp_bilin = GridCubicSmoothingSpline::new([&x, &y], &z_bilin)
+            .with_smooth(0.0)
+            .fit()?;
+        for &(qx, qy) in &[(-1.8_f64, -1.2_f64), (0.3, 0.9), (1.7, -0.5)] {
+            let expected = 2.5 * qx - 1.5 * qy + 0.8 * qx * qy + 3.0;
+            assert_close(
+                sp_bilin.eval_point(qx, qy)?,
+                expected,
+                1e-11,
+                "bilinear smooth=0 exactness",
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_grid_validation_errors() -> Result<()> {
+        let x = array![0.0_f64, 1.0, 2.0];
+        let y = array![0.0_f64, 1.0, 2.0, 3.0];
+        let z = Array2::<f64>::zeros((3, 4));
+
+        // Wrong number of coordinate vectors.
+        assert!(matches!(
+            GridCubicSmoothingSpline::new([&x], &z).fit(),
+            Err(SplineError::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+
+        // Axis length mismatch.
+        assert!(matches!(
+            GridCubicSmoothingSpline::new([&y, &y], &z).fit(),
+            Err(SplineError::DimensionMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ));
+
+        // Out-of-bounds axis override & invalid weights.
+        assert!(matches!(
+            GridCubicSmoothingSpline::new([&x, &y], &z)
+                .with_axis_smooth(Axis(2), 0.5)
+                .fit(),
+            Err(SplineError::AxisOutOfBounds { axis: 2, ndim: 2 })
+        ));
+        assert!(matches!(
+            GridCubicSmoothingSpline::new([&x, &y], &z)
+                .with_axis_weights(Axis(0), &[1.0, -2.0, 1.0])
+                .fit(),
+            Err(SplineError::InvalidWeight)
+        ));
+
+        // Unbuilt accessors return NotBuilt.
+        let unbuilt = GridCubicSmoothingSpline::new([&x, &y], &z);
+        assert!(matches!(unbuilt.try_spline(), Err(SplineError::NotBuilt)));
+        assert!(matches!(unbuilt.try_smooth(), Err(SplineError::NotBuilt)));
+        assert!(matches!(
+            unbuilt.approximate([&x, &y]),
+            Err(SplineError::NotBuilt)
+        ));
+
+        let sp = unbuilt.fit()?;
+        assert!(matches!(
+            sp.differentiate_axis(Axis(2)),
+            Err(SplineError::AxisOutOfBounds { axis: 2, ndim: 2 })
+        ));
+        assert!(matches!(
+            sp.eval_point(f64::NAN, 0.5),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        let empty: [f64; 0] = [];
+        assert!(matches!(
+            sp.eval_2d(&empty, &y),
+            Err(SplineError::EmptyEvaluationSites)
+        ));
+
+        // GridSpline::new returns Result error without panicking.
+        assert!(matches!(
+            GridSpline::new([&x, &y], Array2::<f64>::zeros((5, 12))),
+            Err(SplineError::InvalidCoefficients { cols: 5, pieces: 2 })
+        ));
+
         Ok(())
     }
 }

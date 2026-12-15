@@ -128,6 +128,11 @@ impl<T: Real> NdSpline<T> {
         }
     }
 
+    /// Consumes the spline and returns its underlying `(ndim, order * pieces)` coefficient matrix.
+    pub(crate) fn into_coeffs(self) -> Array2<T> {
+        self.coeffs
+    }
+
     /// Returns the first derivative spline of `self`.
     ///
     /// If the original spline has polynomial `order >= 2` (e.g. `4` for cubic), the returned
@@ -152,27 +157,7 @@ impl<T: Real> NdSpline<T> {
     /// ```
     #[must_use]
     pub fn differentiate(&self) -> Self {
-        if self.order <= 1 {
-            return Self::from_parts_unchecked(
-                self.breaks.clone(),
-                Array2::<T>::zeros((self.ndim, self.pieces)),
-            );
-        }
-
-        let mut dc = Array2::<T>::zeros((self.ndim, (self.order - 1) * self.pieces));
-
-        // Scale each power block `r` (0..order-1) by its polynomial degree `(order - 1 - r)`.
-        for r in 0..(self.order - 1) {
-            let factor = T::from_usize(self.order - 1 - r);
-            let src = self
-                .coeffs
-                .slice(ndarray::s![.., r * self.pieces..(r + 1) * self.pieces]);
-            let mut dst = dc.slice_mut(ndarray::s![.., r * self.pieces..(r + 1) * self.pieces]);
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                *d = s * factor;
-            }
-        }
-
+        let (_, dc) = differentiate_pp_matrix(self.order, self.pieces, self.coeffs.view());
         Self::from_parts_unchecked(self.breaks.clone(), dc)
     }
 
@@ -314,50 +299,95 @@ impl<T: Real> NdSpline<T> {
         X: AsArray<'xi, T>,
     {
         let xi_view = xi.into();
-        let mut values = Array2::<T>::zeros((self.ndim, xi_view.len()));
-
-        if xi_view.is_empty() || self.pieces == 0 || self.order == 0 {
-            return values;
-        }
-
-        let breaks = self.breaks.view();
-        let mut hint = 0usize;
-
-        for (col, &x) in xi_view.iter().enumerate() {
-            if x.is_nan() {
-                for d in 0..self.ndim {
-                    values[[d, col]] = T::nan();
-                }
-                continue;
-            }
-
-            let idx = if hint < self.pieces
-                && (hint == 0 || x >= breaks[hint])
-                && (hint + 1 == self.pieces || x < breaks[hint + 1])
-            {
-                hint
-            } else {
-                find_piece(breaks, self.pieces, x)
-            };
-            hint = idx;
-
-            let t = x - breaks[idx];
-            for d in 0..self.ndim {
-                let mut acc = self.coeffs[[d, idx]];
-                for r in 1..self.order {
-                    acc = MulAdd::mul_add(acc, t, self.coeffs[[d, r * self.pieces + idx]]);
-                }
-                values[[d, col]] = acc;
-            }
-        }
-
-        values
+        eval_pp_matrix(
+            self.breaks.view(),
+            self.order,
+            self.pieces,
+            self.coeffs.view(),
+            xi_view,
+        )
     }
+}
+
+/// Differentiates a 2-D PP coefficient matrix `(nrows, order * pieces)` along its polynomial
+/// degree blocks, returning `(new_order, differentiated_coeffs)`.
+pub(crate) fn differentiate_pp_matrix<T: Real>(
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+) -> (usize, Array2<T>) {
+    let nrows = coeffs.nrows();
+    if order <= 1 {
+        return (1, Array2::<T>::zeros((nrows, pieces)));
+    }
+
+    let new_order = order - 1;
+    let mut dc = Array2::<T>::zeros((nrows, new_order * pieces));
+
+    for r in 0..new_order {
+        let factor = T::from_usize(new_order - r);
+        let src = coeffs.slice(ndarray::s![.., r * pieces..(r + 1) * pieces]);
+        let mut dst = dc.slice_mut(ndarray::s![.., r * pieces..(r + 1) * pieces]);
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = s * factor;
+        }
+    }
+
+    (new_order, dc)
+}
+
+/// Evaluates a 2-D PP coefficient matrix `(nrows, order * pieces)` at query coordinates `xi`,
+/// returning a dense `(nrows, xi.len())` matrix.
+pub(crate) fn eval_pp_matrix<T: Real>(
+    breaks: ArrayView1<'_, T>,
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+    xi_view: ArrayView1<'_, T>,
+) -> Array2<T> {
+    let nrows = coeffs.nrows();
+    let mut values = Array2::<T>::zeros((nrows, xi_view.len()));
+
+    if xi_view.is_empty() || pieces == 0 || order == 0 {
+        return values;
+    }
+
+    let mut hint = 0usize;
+
+    for (col, &x) in xi_view.iter().enumerate() {
+        if x.is_nan() {
+            for d in 0..nrows {
+                values[[d, col]] = T::nan();
+            }
+            continue;
+        }
+
+        let idx = if hint < pieces
+            && (hint == 0 || x >= breaks[hint])
+            && (hint + 1 == pieces || x < breaks[hint + 1])
+        {
+            hint
+        } else {
+            find_piece(breaks, pieces, x)
+        };
+        hint = idx;
+
+        let t = x - breaks[idx];
+        for d in 0..nrows {
+            let mut acc = coeffs[[d, idx]];
+            for r in 1..order {
+                acc = MulAdd::mul_add(acc, t, coeffs[[d, r * pieces + idx]]);
+            }
+            values[[d, col]] = acc;
+        }
+    }
+
+    values
 }
 
 /// Binary search for the piece index `idx` in `0..pieces` containing non-`NaN` coordinate `x`.
 #[inline]
-fn find_piece<T: Real>(breaks: ArrayView1<'_, T>, pieces: usize, x: T) -> usize {
+pub(crate) fn find_piece<T: Real>(breaks: ArrayView1<'_, T>, pieces: usize, x: T) -> usize {
     let mut lo = 0usize;
     let mut hi = pieces - 1;
     while lo < hi {

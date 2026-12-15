@@ -8,16 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `GridCubicSmoothingSpline` and `GridSpline<T, D>` (`src/grid.rs`) for tensor-product natural cubic smoothing splines on 2-D surfaces and N-D rectilinear grids, including per-axis smoothing/weights, `eval_2d()`, zero-allocation `eval_point()`, and exact partial derivatives via `differentiate_axis()`.
 - `CubicSmoothingSpline::fit()` returning `Result<NdSpline<T>>` directly without an intermediate `Option`.
 - `NdSpline::eval_1d()` and `CubicSmoothingSpline::eval_1d()` returning a flat `Result<Array1<T>>` for 1-D splines without `.row(0)` indexing.
 - `NdSpline::try_approximate()` for validated multi-dimensional evaluation (`Result<Array2<T>>`).
 - Fallible builder accessors `try_spline()`, `try_into_spline()`, and `try_smooth()` returning `Result<_, SplineError>` (`SplineError::NotBuilt`).
 - `SplineError::NotOneDimensional` and `SplineError::EmptyData` error variants.
-- Dedicated `spline-approx-examples` workspace crate (`examples/`, `publish = false`) with five interactive and static plotting examples powered by `cartesius`:
+- Dedicated `spline-approx-examples` workspace crate (`examples/`, `publish = false`) with six interactive and static plotting examples powered by `cartesius`:
   - `smoothing_comparison`: 2×2 comparison across `smooth = 0.0`, automatic `csaps`, `0.50`, and `1.0`
   - `weighted_and_outliers`: inverse-variance weighted smoothing (`w = 1/σ²`) with `±σ` error bars and residuals
   - `derivatives`: exact `S(x)`, `S'(x)`, and `S''(x)` against analytical references
   - `multidim_curves`: simultaneous 3-channel fitting and 2-D parametric trajectory `(x(t), y(t))` along `Axis(0)`
+  - `grid_surface_3d`: rotatable 2×2 3-D surface comparison (`Surface3D` + `Series3D`) for `GridCubicSmoothingSpline` and partial derivative `∂S/∂x`
   - `interactive_smoothing`: live `smooth` slider updating `S(x)` and `S'(x)` in real time
 - `LICENSE-APACHE` and `LICENSE-MIT` license files in the repository root.
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`) checking formatting, `clippy`, workspace tests, and MSRV 1.85 for the core library.

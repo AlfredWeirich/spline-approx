@@ -460,7 +460,7 @@ where
 }
 
 /// Validates that `smooth` is finite and within `[0, 1]`.
-fn validate_smooth_value<T: Real>(smooth: T) -> Result<()> {
+pub(crate) fn validate_smooth_value<T: Real>(smooth: T) -> Result<()> {
     if !smooth.is_finite() || !(T::zero()..=T::one()).contains(&smooth) {
         return Err(SplineError::InvalidSmooth {
             value: format!("{smooth:?}"),
@@ -591,7 +591,7 @@ where
 ///
 /// Uses a zero-copy view when strides are contiguous, falling back to a contiguous copy
 /// when `axis` is not the trailing C-order axis.
-fn to_2d<'a, T: 'a + Clone, D, I>(data: I, axis: Axis) -> Result<CowArray<'a, T, Ix2>>
+pub(crate) fn to_2d<'a, T: 'a + Clone, D, I>(data: I, axis: Axis) -> Result<CowArray<'a, T, Ix2>>
 where
     D: Dimension,
     I: AsArray<'a, T, D>,
@@ -643,7 +643,11 @@ where
 
 /// Inverse of [`to_2d`] for an owned 2-D matrix: reshapes `(m, n)` into `shape` with
 /// the sample dimension restored to `axis`.
-fn from_2d_owned<T, D, S>(data: Array2<T>, shape: S, axis: Axis) -> Result<Array<T, S::Dim>>
+pub(crate) fn from_2d_owned<T, D, S>(
+    data: Array2<T>,
+    shape: S,
+    axis: Axis,
+) -> Result<Array<T, S::Dim>>
 where
     T: Clone,
     D: Dimension,
@@ -690,7 +694,7 @@ where
 }
 
 /// Constructs an `ndarray::Dimension` of rank `ndim` from a dimension vector.
-fn dim_from_vec<D: Dimension>(ndim: usize, dimv: Vec<usize>) -> D {
+pub(crate) fn dim_from_vec<D: Dimension>(ndim: usize, dimv: Vec<usize>) -> D {
     let mut dim = D::zeros(ndim);
     for (slot, val) in dim.as_array_view_mut().iter_mut().zip(dimv) {
         *slot = val;
