@@ -17,3 +17,7 @@ exclude = ["assets/*"]
 ndarray = "0.17"
 num-traits = "0.2.19"
 thiserror = "2.0"
+
+[dev-dependencies]
+cartesius = "0.3"
+iced = { version = "0.14", features = ["canvas", "image-without-codecs"] }
