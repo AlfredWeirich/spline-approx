@@ -1,8 +1,13 @@
 # `spline-approx`
 
+[![Crates.io](https://img.shields.io/crates/v/spline-approx.svg)](https://crates.io/crates/spline-approx)
+[![Docs.rs](https://docs.rs/spline-approx/badge.svg)](https://docs.rs/spline-approx)
+[![CI](https://github.com/AlfredWeirich/spline-approx/actions/workflows/ci.yml/badge.svg)](https://github.com/AlfredWeirich/spline-approx/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/spline-approx.svg)](LICENSE-MIT)
+
 Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `ndarray`.
 
-![Spline smoothing demo](https://raw.githubusercontent.com/AlfredWeirich/ferro-spline-approx/v0.3.1/assets/SplineDemo.gif)
+![Spline smoothing demo](https://raw.githubusercontent.com/AlfredWeirich/spline-approx/v0.3.2/assets/SplineDemo.gif)
 
 ## Features
 
@@ -87,6 +92,20 @@ fn main() -> spline_approx::Result<()> {
 }
 ```
 
+## Examples
+
+Interactive and static plotting examples live in the dedicated `spline-approx-examples` workspace
+crate (`examples/`, powered by [`cartesius`](https://crates.io/crates/cartesius)), keeping the core
+`spline-approx` library free of GUI/plotting dependencies.
+
+| Example | Description | Command |
+| :--- | :--- | :--- |
+| `smoothing_comparison` | 2×2 grid comparing `smooth = 0.0` (linear regression), automatic `csaps` heuristic, `0.50`, and `1.0` (interpolation) | `cargo run -p spline-approx-examples --bin smoothing_comparison` |
+| `weighted_and_outliers` | Unweighted vs. inverse-variance weighted (`w = 1/σ²`) fit with `±σ` error bars and pointwise residuals | `cargo run -p spline-approx-examples --bin weighted_and_outliers` |
+| `derivatives` | Exact `S(x)`, `S'(x)`, and `S''(x)` compared against analytical derivatives (showing natural BCs `S'' = 0`) | `cargo run -p spline-approx-examples --bin derivatives` |
+| `multidim_curves` | Simultaneous 3-channel fitting and 2-D parametric trajectory `(x(t), y(t))` along `Axis(0)` | `cargo run -p spline-approx-examples --bin multidim_curves` |
+| `interactive_smoothing` | Interactive slider (`smooth` in `[0, 1]`) updating `S(x)` and `S'(x)` in real time | `cargo run -p spline-approx-examples --bin interactive_smoothing` |
+
 ## References
 
 - Carl de Boor, *A Practical Guide to Splines*, Springer (smoothing spline formulation `SMOOTH`).
@@ -96,7 +115,7 @@ fn main() -> spline_approx::Result<()> {
 
 Licensed under either of
 
-- Apache License, Version 2.0 (`LICENSE-APACHE` or <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license (`LICENSE-MIT` or <http://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.

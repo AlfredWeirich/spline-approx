@@ -7,7 +7,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example weighted_and_outliers
+//! cargo run -p spline-approx-examples --bin weighted_and_outliers
 //! ```
 
 use cartesius::{
@@ -155,9 +155,12 @@ fn main() -> iced::Result {
         .y_label("Residual")
         .with_legend_position(LegendPosition::UpperRight);
 
-    let grid = MultiChart::new(vec![GridItem::from(fit_chart), GridItem::from(residual_chart)])
-        .with_columns(1)
-        .with_theme(ChartTheme::light());
+    let grid = MultiChart::new(vec![
+        GridItem::from(fit_chart),
+        GridItem::from(residual_chart),
+    ])
+    .with_columns(1)
+    .with_theme(ChartTheme::light());
 
     run_static("spline-approx — Weighted Smoothing & Outliers", grid)
 }

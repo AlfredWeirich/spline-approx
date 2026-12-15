@@ -1,5 +1,6 @@
 /target
 Cargo.lock
 Review.md
+.tokensave/
 assets/SplineDemo.mov
 assets/mk_gif.sh

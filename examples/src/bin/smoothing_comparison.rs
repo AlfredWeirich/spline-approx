@@ -6,7 +6,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example smoothing_comparison
+//! cargo run -p spline-approx-examples --bin smoothing_comparison
 //! ```
 
 use std::f64::consts::TAU;
@@ -39,10 +39,38 @@ fn main() -> iced::Result {
         .map(|&v| v.sin() + 0.35 * (2.0 * v).cos())
         .collect();
 
-    let c_linear = build_panel("1. Linear Regression (smooth = 0.0)", &x, &y, &xi, &y_true, Some(0.0));
-    let c_auto = build_panel("2. Auto Smoothing (csaps heuristic)", &x, &y, &xi, &y_true, None);
-    let c_mid = build_panel("3. Balanced Smoothing (smooth = 0.50)", &x, &y, &xi, &y_true, Some(0.5));
-    let c_interp = build_panel("4. Natural Interpolation (smooth = 1.0)", &x, &y, &xi, &y_true, Some(1.0));
+    let c_linear = build_panel(
+        "1. Linear Regression (smooth = 0.0)",
+        &x,
+        &y,
+        &xi,
+        &y_true,
+        Some(0.0),
+    );
+    let c_auto = build_panel(
+        "2. Auto Smoothing (csaps heuristic)",
+        &x,
+        &y,
+        &xi,
+        &y_true,
+        None,
+    );
+    let c_mid = build_panel(
+        "3. Balanced Smoothing (smooth = 0.50)",
+        &x,
+        &y,
+        &xi,
+        &y_true,
+        Some(0.5),
+    );
+    let c_interp = build_panel(
+        "4. Natural Interpolation (smooth = 1.0)",
+        &x,
+        &y,
+        &xi,
+        &y_true,
+        Some(1.0),
+    );
 
     let grid = MultiChart::new(vec![
         GridItem::from(c_linear),

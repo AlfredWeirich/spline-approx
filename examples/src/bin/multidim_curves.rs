@@ -8,7 +8,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example multidim_curves
+//! cargo run -p spline-approx-examples --bin multidim_curves
 //! ```
 
 use std::f64::consts::TAU;
@@ -58,7 +58,9 @@ fn make_multichannel_chart() -> SingleChart {
         .expect("3-channel fit succeeds");
 
     let ti = Array1::linspace(0.0_f64, 10.0, 200);
-    let yi = fitted.approximate(&ti).expect("3-channel evaluation succeeds");
+    let yi = fitted
+        .approximate(&ti)
+        .expect("3-channel evaluation succeeds");
 
     let colors = [[30, 136, 229], [229, 57, 53], [67, 160, 71]];
     let names = ["Channel A", "Channel B", "Channel C"];
@@ -125,7 +127,9 @@ fn make_parametric_2d_chart() -> SingleChart {
         .expect("2D trajectory fit succeeds");
 
     let ti = Array1::linspace(0.0_f64, TAU * 1.5, 320);
-    let xyi = fitted.approximate(&ti).expect("2D trajectory eval succeeds");
+    let xyi = fitted
+        .approximate(&ti)
+        .expect("2D trajectory eval succeeds");
 
     let raw_pts = Series::new(
         "Noisy waypoints",
@@ -135,9 +139,7 @@ fn make_parametric_2d_chart() -> SingleChart {
             color: Some([229, 57, 53]),
         },
     )
-    .with_points(
-        (0..n).map(|i| PointData::new(xy[[i, 0]] as f32, xy[[i, 1]] as f32)),
-    );
+    .with_points((0..n).map(|i| PointData::new(xy[[i, 0]] as f32, xy[[i, 1]] as f32)));
 
     let smooth_path = Series::new(
         "Smoothed trajectory (x(t), y(t))",
@@ -146,9 +148,7 @@ fn make_parametric_2d_chart() -> SingleChart {
             color: Some([30, 136, 229]),
         },
     )
-    .with_points(
-        (0..ti.len()).map(|i| PointData::new(xyi[[i, 0]] as f32, xyi[[i, 1]] as f32)),
-    );
+    .with_points((0..ti.len()).map(|i| PointData::new(xyi[[i, 0]] as f32, xyi[[i, 1]] as f32)));
 
     SingleChart::new("2. Parametric 2-D Trajectory (x(t), y(t))")
         .series(vec![raw_pts, smooth_path])

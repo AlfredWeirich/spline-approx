@@ -5,7 +5,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example interactive_smoothing
+//! cargo run -p spline-approx-examples --bin interactive_smoothing
 //! ```
 
 use cartesius::{

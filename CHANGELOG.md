@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Dedicated `spline-approx-examples` workspace crate (`examples/`, `publish = false`) with five interactive and static plotting examples powered by `cartesius`:
+  - `smoothing_comparison`: 2×2 comparison across `smooth = 0.0`, automatic `csaps`, `0.50`, and `1.0`
+  - `weighted_and_outliers`: inverse-variance weighted smoothing (`w = 1/σ²`) with `±σ` error bars and residuals
+  - `derivatives`: exact `S(x)`, `S'(x)`, and `S''(x)` against analytical references
+  - `multidim_curves`: simultaneous 3-channel fitting and 2-D parametric trajectory `(x(t), y(t))` along `Axis(0)`
+  - `interactive_smoothing`: live `smooth` slider updating `S(x)` and `S'(x)` in real time
+- `LICENSE-APACHE` and `LICENSE-MIT` license files in the repository root.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) checking formatting, `clippy`, workspace tests, and MSRV 1.85 for the core library.
+- `CHANGELOG.md` and README badges (crates.io, docs.rs, CI, license).
+
+### Changed
+- Converted the repository into a Cargo workspace so `spline-approx` has no dependency (not even dev-dependency) on `cartesius` or `iced`.
+
+## [0.3.1] - 2026-12-11
+
+### Changed
+- Improved `README.md` documentation and added animated spline smoothing demo (`assets/SplineDemo.gif`).
+- Excluded `assets/*` from published crates.io packages.
+
+## [0.3.0] - 2026-12-10
+
+### Added
+- Dedicated `O(N)` symmetric pentadiagonal `L D L^T` solver (`linalg.rs`) removing external sparse-matrix dependencies.
+- Owned, lifetime-free (`Send + Sync + 'static`) `NdSpline<T>` representation with `try_new`, `differentiate`, and monotonicity-hinted Horner evaluation.
+- Direct `O(N)` weighted linear least-squares regression for `smooth = 0.0`.
+- Structured `SplineError` (`CsapsError` alias) validation and error reporting.
+- Modular crate structure (`error`, `linalg`, `smoothing`, `spline`, `traits`) and comprehensive unit/doc test suite.
+
+### Changed
+- Upgraded `ndarray` to `0.17` and set MSRV to Rust `1.85` (Edition 2024).
+
+## [0.2.2] - 2026-12-10
+
+### Changed
+- Updated crate metadata, keywords, and categories for crates.io.
+
+## [0.2.1] - 2026-12-10
+
+### Changed
+- Initial crate polish and documentation cleanup.
+
+## [0.2.0] - 2026-12-10
+
+### Added
+- Initial release of `spline-approx` on crates.io.

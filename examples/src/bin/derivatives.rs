@@ -8,7 +8,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example derivatives
+//! cargo run -p spline-approx-examples --bin derivatives
 //! ```
 
 use cartesius::{
@@ -76,9 +76,21 @@ fn main() -> iced::Result {
 
     let s0_chart = SingleChart::new("1. Fitted Spline S(x)")
         .series(vec![
-            make_line("True f(x)", &xi, xi.iter().map(|&v| f_val(v)), [170, 170, 180], 1),
+            make_line(
+                "True f(x)",
+                &xi,
+                xi.iter().map(|&v| f_val(v)),
+                [170, 170, 180],
+                1,
+            ),
             raw_pts,
-            make_line("Spline S(x)", &xi, s0.row(0).iter().copied(), [30, 136, 229], 3),
+            make_line(
+                "Spline S(x)",
+                &xi,
+                s0.row(0).iter().copied(),
+                [30, 136, 229],
+                3,
+            ),
         ])
         .x_label("x")
         .y_label("S(x)")
@@ -87,22 +99,47 @@ fn main() -> iced::Result {
     // Panel 2: S'(x)
     let s1_chart = SingleChart::new("2. First Derivative S'(x)")
         .series(vec![
-            make_line("True f'(x)", &xi, xi.iter().map(|&v| f_d1(v)), [170, 170, 180], 1),
-            make_line("Spline S'(x)", &xi, s1.row(0).iter().copied(), [0, 150, 136], 3),
+            make_line(
+                "True f'(x)",
+                &xi,
+                xi.iter().map(|&v| f_d1(v)),
+                [170, 170, 180],
+                1,
+            ),
+            make_line(
+                "Spline S'(x)",
+                &xi,
+                s1.row(0).iter().copied(),
+                [0, 150, 136],
+                3,
+            ),
         ])
         .x_label("x")
         .y_label("S'(x)")
         .with_legend_position(LegendPosition::UpperRight);
 
     // Panel 3: S''(x)
-    let s2_chart = SingleChart::new("3. Second Derivative S''(x)  [Natural BCs: S''(0) = S''(8) = 0]")
-        .series(vec![
-            make_line("True f''(x)", &xi, xi.iter().map(|&v| f_d2(v)), [170, 170, 180], 1),
-            make_line("Spline S''(x)", &xi, s2.row(0).iter().copied(), [142, 36, 170], 3),
-        ])
-        .x_label("x")
-        .y_label("S''(x)")
-        .with_legend_position(LegendPosition::UpperRight);
+    let s2_chart =
+        SingleChart::new("3. Second Derivative S''(x)  [Natural BCs: S''(0) = S''(8) = 0]")
+            .series(vec![
+                make_line(
+                    "True f''(x)",
+                    &xi,
+                    xi.iter().map(|&v| f_d2(v)),
+                    [170, 170, 180],
+                    1,
+                ),
+                make_line(
+                    "Spline S''(x)",
+                    &xi,
+                    s2.row(0).iter().copied(),
+                    [142, 36, 170],
+                    3,
+                ),
+            ])
+            .x_label("x")
+            .y_label("S''(x)")
+            .with_legend_position(LegendPosition::UpperRight);
 
     let grid = MultiChart::new(vec![
         GridItem::from(s0_chart),
