@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use ndarray::{ArcArray1, Array2, ArrayView1, ArrayView2, AsArray, Ix1};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, AsArray, Ix1};
 use num_traits::MulAdd;
 
 use crate::error::{Result, SplineError};
@@ -45,6 +45,7 @@ impl<T: Real> NdSpline<T> {
     /// - `breaks` or `coeffs` contain non-finite values ([`SplineError::NonFiniteInput`]),
     /// - `breaks` are not strictly increasing ([`SplineError::NonMonotonicSites`]) or have
     ///   unrepresentable spacing ([`SplineError::InvalidSiteSpacing`]),
+    /// - `coeffs.nrows()` is `0` ([`SplineError::EmptyData`]),
     /// - `coeffs.ncols()` is `0` or not a multiple of `pieces` ([`SplineError::InvalidCoefficients`]).
     ///
     /// # Examples
@@ -75,6 +76,10 @@ impl<T: Real> NdSpline<T> {
         }
         validate_data_sites(breaks_view)?;
 
+        if coeffs.nrows() == 0 {
+            return Err(SplineError::EmptyData { field: "coeffs" });
+        }
+
         if !coeffs.iter().all(|v| v.is_finite()) {
             return Err(SplineError::NonFiniteInput { field: "coeffs" });
         }
@@ -95,20 +100,19 @@ impl<T: Real> NdSpline<T> {
         })
     }
 
-    /// Constructs an [`NdSpline`] from breakpoints and coefficients, panicking if invalid.
+    /// Constructs a validated [`NdSpline`] from breakpoints and a coefficient matrix.
     ///
-    /// Prefer [`NdSpline::try_new`] when handling untrusted or dynamic inputs.
+    /// This constructor never panics; it validates all inputs and delegates directly to
+    /// [`NdSpline::try_new`].
     ///
-    /// # Panics
-    /// Panics if [`NdSpline::try_new`] returns an error (e.g. fewer than 2 breakpoints,
-    /// non-monotonic/non-finite breakpoints, or incompatible coefficient dimensions).
-    #[must_use]
-    pub fn new<'a, B>(breaks: B, coeffs: Array2<T>) -> Self
+    /// # Errors
+    /// Returns a [`SplineError`] under the same conditions as [`NdSpline::try_new`].
+    pub fn new<'a, B>(breaks: B, coeffs: Array2<T>) -> Result<Self>
     where
         T: 'a,
         B: AsArray<'a, T, Ix1>,
     {
-        Self::try_new(breaks, coeffs).expect("invalid NdSpline breaks or coefficients")
+        Self::try_new(breaks, coeffs)
     }
 
     /// Internal constructor used after fitting or differentiation where invariants are guaranteed.
@@ -139,9 +143,7 @@ impl<T: Real> NdSpline<T> {
     /// let y = array![0.0_f64, 1.0, 4.0, 9.0]; // y = x^2
     /// let spline = CubicSmoothingSpline::new(&x, &y)
     ///     .with_smooth(1.0)
-    ///     .build()?
-    ///     .into_spline()
-    ///     .unwrap();
+    ///     .fit()?;
     /// let deriv1 = spline.differentiate();
     /// let deriv2 = deriv1.differentiate();
     /// assert_eq!(deriv1.order(), 3);
@@ -202,6 +204,94 @@ impl<T: Real> NdSpline<T> {
     #[must_use]
     pub fn coeffs(&self) -> ArrayView2<'_, T> {
         self.coeffs.view()
+    }
+
+    /// Evaluates a 1-D spline (`ndim == 1`) at each coordinate in `xi`, returning a flat
+    /// [`Array1<T>`] without needing `.row(0)` indexing.
+    ///
+    /// Unlike [`NdSpline::approximate`], this method validates `xi` consistently with
+    /// [`CubicSmoothingSpline::approximate`](crate::CubicSmoothingSpline::approximate), rejecting
+    /// empty or non-finite query arrays with a structured [`SplineError`].
+    ///
+    /// # Arguments
+    /// - `xi`: non-empty 1-D array or slice of finite evaluation coordinates.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`SplineError::NotOneDimensional`] if `self.ndim() != 1`,
+    /// - [`SplineError::EmptyEvaluationSites`] if `xi` is empty,
+    /// - [`SplineError::NonFiniteInput`] if `xi` contains `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    /// ```
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let x = [0.0_f64, 1.0, 2.0, 3.0];
+    /// let y = [0.0_f64, 1.0, 4.0, 9.0];
+    /// let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+    ///
+    /// let yi = spline.eval_1d(&[0.5, 1.5, 2.5])?;
+    /// assert_eq!(yi.len(), 3);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn eval_1d<'xi, X>(&self, xi: X) -> Result<Array1<T>>
+    where
+        T: 'xi,
+        X: AsArray<'xi, T>,
+    {
+        if self.ndim != 1 {
+            return Err(SplineError::NotOneDimensional { ndim: self.ndim });
+        }
+
+        let xi_view = xi.into();
+        validate_eval_sites(xi_view)?;
+
+        let mut values = Array1::<T>::zeros(xi_view.len());
+        if self.pieces == 0 || self.order == 0 {
+            return Ok(values);
+        }
+
+        let breaks = self.breaks.view();
+        let mut hint = 0usize;
+
+        for (out, &x) in values.iter_mut().zip(xi_view.iter()) {
+            let idx = if hint < self.pieces
+                && (hint == 0 || x >= breaks[hint])
+                && (hint + 1 == self.pieces || x < breaks[hint + 1])
+            {
+                hint
+            } else {
+                find_piece(breaks, self.pieces, x)
+            };
+            hint = idx;
+
+            let t = x - breaks[idx];
+            let mut acc = self.coeffs[[0, idx]];
+            for r in 1..self.order {
+                acc = MulAdd::mul_add(acc, t, self.coeffs[[0, r * self.pieces + idx]]);
+            }
+            *out = acc;
+        }
+
+        Ok(values)
+    }
+
+    /// Validated multi-dimensional evaluation at query coordinates `xi`.
+    ///
+    /// Rejects empty or non-finite `xi` with a structured [`SplineError`], then evaluates all
+    /// `ndim` output dimensions into a `(ndim, xi.len())` [`Array2<T>`].
+    ///
+    /// # Errors
+    /// Returns [`SplineError::EmptyEvaluationSites`] if `xi` is empty or
+    /// [`SplineError::NonFiniteInput`] if `xi` contains `NaN` or `±Inf`.
+    pub fn try_approximate<'xi, X>(&self, xi: X) -> Result<Array2<T>>
+    where
+        T: 'xi,
+        X: AsArray<'xi, T>,
+    {
+        let xi_view = xi.into();
+        validate_eval_sites(xi_view)?;
+        Ok(self.approximate(xi_view))
     }
 
     /// Evaluates the spline at each coordinate in `xi`.
@@ -316,5 +406,16 @@ pub(crate) fn validate_data_sites<T: Real>(x: ArrayView1<'_, T>) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Validates that evaluation sites `xi` are non-empty and finite.
+pub(crate) fn validate_eval_sites<T: Real>(xi: ArrayView1<'_, T>) -> Result<()> {
+    if xi.is_empty() {
+        return Err(SplineError::EmptyEvaluationSites);
+    }
+    if !xi.iter().all(|v| v.is_finite()) {
+        return Err(SplineError::NonFiniteInput { field: "xi" });
+    }
     Ok(())
 }

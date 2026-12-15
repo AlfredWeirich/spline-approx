@@ -1,5 +1,5 @@
 //! Demonstrates inverse-variance weighted smoothing (`with_weights`) in the presence of
-//! high-uncertainty outlier measurements.
+//! high-uncertainty outlier measurements, using `fit()` and `eval_1d()`.
 //!
 //! Top tile: Raw measurements with `±σ` vertical error bars, comparing an unweighted spline
 //! against a weighted spline (`w_i = 1 / σ_i²`) that naturally down-weights the noisy outliers.
@@ -10,6 +10,10 @@
 //! cargo run -p spline-approx-examples --bin weighted_and_outliers
 //! ```
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::error::Error;
+
 use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
     run_static,
@@ -18,7 +22,7 @@ use ndarray::Array1;
 use spline_approx::CubicSmoothingSpline;
 
 /// Launches the weighted-vs-unweighted outlier smoothing comparison.
-fn main() -> iced::Result {
+fn main() -> Result<(), Box<dyn Error>> {
     let x: Vec<f64> = (0..18).map(|i| i as f64 * 0.5).collect();
 
     // True underlying exponential relaxation curve + small noise, plus two strong outliers.
@@ -44,22 +48,18 @@ fn main() -> iced::Result {
 
     let xi = Array1::linspace(0.0, 8.5, 220);
 
-    let unweighted = CubicSmoothingSpline::new(&x, &y)
-        .with_smooth(0.65)
-        .build()
-        .expect("unweighted fit succeeds");
+    let unweighted = CubicSmoothingSpline::new(&x, &y).with_smooth(0.65).fit()?;
 
     let weighted = CubicSmoothingSpline::new(&x, &y)
         .with_weights(&weights)
         .with_smooth(0.65)
-        .build()
-        .expect("weighted fit succeeds");
+        .fit()?;
 
-    let yi_unweighted = unweighted.approximate(&xi).expect("eval unweighted");
-    let yi_weighted = weighted.approximate(&xi).expect("eval weighted");
+    let yi_unweighted = unweighted.eval_1d(&xi)?;
+    let yi_weighted = weighted.eval_1d(&xi)?;
 
-    let at_x_unweighted = unweighted.approximate(&x).expect("eval unweighted at x");
-    let at_x_weighted = weighted.approximate(&x).expect("eval weighted at x");
+    let at_x_unweighted = unweighted.eval_1d(&x)?;
+    let at_x_weighted = weighted.eval_1d(&x)?;
 
     // Top chart: measurements with ±σ bars and both splines.
     let raw_series = Series::new(
@@ -162,5 +162,6 @@ fn main() -> iced::Result {
     .with_columns(1)
     .with_theme(ChartTheme::light());
 
-    run_static("spline-approx — Weighted Smoothing & Outliers", grid)
+    run_static("spline-approx — Weighted Smoothing & Outliers", grid)?;
+    Ok(())
 }

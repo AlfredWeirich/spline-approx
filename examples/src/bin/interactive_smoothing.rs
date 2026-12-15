@@ -8,6 +8,8 @@
 //! cargo run -p spline-approx-examples --bin interactive_smoothing
 //! ```
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
 };
@@ -46,6 +48,7 @@ struct InteractiveSplineApp {
     xi: Array1<f64>,
     smooth: f64,
     auto_smooth: f64,
+    last_error: Option<String>,
     multi_chart: MultiChart,
 }
 
@@ -56,12 +59,10 @@ impl InteractiveSplineApp {
         let y = vec![2.3, 3.5, 3.3, 1.2, 4.5, 6.2, 1.1, 5.6, 7.2, 1.5];
         let xi = Array1::linspace(1.0, 9.0, 200);
 
-        let auto_fitted = CubicSmoothingSpline::new(&x, &y)
-            .build()
-            .expect("auto fit succeeds");
-        let auto_smooth = auto_fitted.smooth().unwrap_or(0.5);
-
-        let (spline_pts, deriv_pts) = evaluate_curves(&x, &y, &xi, auto_smooth);
+        let (auto_smooth, spline_pts, deriv_pts, last_error) = match init_auto_curves(&x, &y, &xi) {
+            Ok((p, s0, s1)) => (p, s0, s1, None),
+            Err(err) => (0.5, Vec::new(), Vec::new(), Some(err.to_string())),
+        };
 
         let raw_series = Series::new(
             "Data points",
@@ -120,15 +121,29 @@ impl InteractiveSplineApp {
             xi,
             smooth: auto_smooth,
             auto_smooth,
+            last_error,
             multi_chart,
         }
     }
 
     /// Recomputes both curves and pushes the updated points into the [`MultiChart`].
     fn recompute(&mut self) {
-        let (spline_pts, deriv_pts) = evaluate_curves(&self.x, &self.y, &self.xi, self.smooth);
-        let _ = self.multi_chart.set_series_data(0, 1, spline_pts);
-        let _ = self.multi_chart.set_series_data(1, 0, deriv_pts);
+        match evaluate_curves(&self.x, &self.y, &self.xi, self.smooth) {
+            Ok((spline_pts, deriv_pts)) => {
+                if let Err(err) = self.multi_chart.set_series_data(0, 1, spline_pts) {
+                    self.last_error = Some(err.to_string());
+                    return;
+                }
+                if let Err(err) = self.multi_chart.set_series_data(1, 0, deriv_pts) {
+                    self.last_error = Some(err.to_string());
+                    return;
+                }
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
     }
 
     /// Handles UI events from the slider and toolbar buttons.
@@ -165,9 +180,11 @@ impl InteractiveSplineApp {
             )
             .push(button(text("Reset Views")).on_press(Message::ResetViews));
 
-        let content = Column::new()
-            .spacing(10)
-            .push(controls)
+        let mut content = Column::new().spacing(10).push(controls);
+        if let Some(err) = &self.last_error {
+            content = content.push(text(format!("Error: {err}")));
+        }
+        content = content
             .push(self.multi_chart.to_element())
             .width(Length::Fill)
             .height(Length::Fill);
@@ -180,34 +197,49 @@ impl InteractiveSplineApp {
     }
 }
 
-/// Fits a spline for `smooth` and returns `(S(xi), S'(xi))` as [`PointData`] vectors.
+/// Computes the automatic `csaps` smoothing parameter and initial `(S(xi), S'(xi))` curves.
+fn init_auto_curves(
+    x: &[f64],
+    y: &[f64],
+    xi: &Array1<f64>,
+) -> spline_approx::Result<(f64, Vec<PointData>, Vec<PointData>)> {
+    let built = CubicSmoothingSpline::new(x, y).build()?;
+    let auto_smooth = built.try_smooth()?;
+    let spline = built.try_into_spline()?;
+    let (s0, s1) = eval_spline_and_deriv(&spline, xi)?;
+    Ok((auto_smooth, s0, s1))
+}
+
+/// Fits a spline for `smooth` via `fit()` and returns `(S(xi), S'(xi))` as [`PointData`] vectors.
 fn evaluate_curves(
     x: &[f64],
     y: &[f64],
     xi: &Array1<f64>,
     smooth: f64,
-) -> (Vec<PointData>, Vec<PointData>) {
-    let spline = CubicSmoothingSpline::new(x, y)
-        .with_smooth(smooth)
-        .build()
-        .expect("fit succeeds")
-        .into_spline()
-        .expect("spline present");
+) -> spline_approx::Result<(Vec<PointData>, Vec<PointData>)> {
+    let spline = CubicSmoothingSpline::new(x, y).with_smooth(smooth).fit()?;
+    eval_spline_and_deriv(&spline, xi)
+}
 
-    let s0 = spline.approximate(xi);
-    let s1 = spline.differentiate().approximate(xi);
+/// Evaluates `S(xi)` and `S'(xi)` via `eval_1d()` and maps them to [`PointData`].
+fn eval_spline_and_deriv(
+    spline: &spline_approx::NdSpline<f64>,
+    xi: &Array1<f64>,
+) -> spline_approx::Result<(Vec<PointData>, Vec<PointData>)> {
+    let s0 = spline.eval_1d(xi)?;
+    let s1 = spline.differentiate().eval_1d(xi)?;
 
     let spline_pts = xi
         .iter()
-        .zip(s0.row(0).iter())
+        .zip(s0.iter())
         .map(|(&xx, &yy)| PointData::new(xx as f32, yy as f32))
         .collect();
 
     let deriv_pts = xi
         .iter()
-        .zip(s1.row(0).iter())
+        .zip(s1.iter())
         .map(|(&xx, &yy)| PointData::new(xx as f32, yy as f32))
         .collect();
 
-    (spline_pts, deriv_pts)
+    Ok((spline_pts, deriv_pts))
 }

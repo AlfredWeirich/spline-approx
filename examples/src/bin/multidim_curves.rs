@@ -4,13 +4,17 @@
 //! - **Left:** Three simultaneous sensor channels stored as columns of an `(N, 3)` `Array2`,
 //!   smoothed in one `CubicSmoothingSpline::new(&t, &channels).with_axis(Axis(0))` call.
 //! - **Right:** A noisy 2-D parametric spiral trajectory `(x(t), y(t))` stored as an `(N, 2)`
-//!   `Array2`, smoothed jointly as a vector-valued spline and plotted in the XY plane.
+//!   `Array2`, smoothed jointly via `fit()` as a vector-valued [`spline_approx::NdSpline`] and
+//!   plotted in the XY plane.
 //!
 //! Run with:
 //! ```bash
 //! cargo run -p spline-approx-examples --bin multidim_curves
 //! ```
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::error::Error;
 use std::f64::consts::TAU;
 
 use cartesius::{
@@ -21,9 +25,9 @@ use ndarray::{Array1, Array2, Axis};
 use spline_approx::CubicSmoothingSpline;
 
 /// Builds and renders the two multi-dimensional spline charts.
-fn main() -> iced::Result {
-    let channels_chart = make_multichannel_chart();
-    let trajectory_chart = make_parametric_2d_chart();
+fn main() -> Result<(), Box<dyn Error>> {
+    let channels_chart = make_multichannel_chart()?;
+    let trajectory_chart = make_parametric_2d_chart()?;
 
     let grid = MultiChart::new(vec![
         GridItem::from(channels_chart),
@@ -32,11 +36,12 @@ fn main() -> iced::Result {
     .with_columns(2)
     .with_theme(ChartTheme::light());
 
-    run_static("spline-approx — Multi-Dimensional Splines (N-D)", grid)
+    run_static("spline-approx — Multi-Dimensional Splines (N-D)", grid)?;
+    Ok(())
 }
 
 /// Fits three sensor channels stored column-wise in an `(N, 3)` matrix along `Axis(0)`.
-fn make_multichannel_chart() -> SingleChart {
+fn make_multichannel_chart() -> spline_approx::Result<SingleChart> {
     let n = 30;
     let t = Array1::linspace(0.0_f64, 10.0, n);
     let mut y = Array2::<f64>::zeros((n, 3));
@@ -54,13 +59,10 @@ fn make_multichannel_chart() -> SingleChart {
     let fitted = CubicSmoothingSpline::new(&t, &y)
         .with_axis(Axis(0))
         .with_smooth(0.55)
-        .build()
-        .expect("3-channel fit succeeds");
+        .build()?;
 
     let ti = Array1::linspace(0.0_f64, 10.0, 200);
-    let yi = fitted
-        .approximate(&ti)
-        .expect("3-channel evaluation succeeds");
+    let yi = fitted.approximate(&ti)?;
 
     let colors = [[30, 136, 229], [229, 57, 53], [67, 160, 71]];
     let names = ["Channel A", "Channel B", "Channel C"];
@@ -99,15 +101,15 @@ fn make_multichannel_chart() -> SingleChart {
         );
     }
 
-    SingleChart::new("1. Three-Channel Fit via Axis(0)")
+    Ok(SingleChart::new("1. Three-Channel Fit via Axis(0)")
         .series(series)
         .x_label("Time t")
         .y_label("Amplitude")
-        .with_legend_position(LegendPosition::LowerLeft)
+        .with_legend_position(LegendPosition::LowerLeft))
 }
 
-/// Fits a 2-D parametric curve `(x(t), y(t))` jointly in one `CubicSmoothingSpline` call.
-fn make_parametric_2d_chart() -> SingleChart {
+/// Fits a 2-D parametric curve `(x(t), y(t))` jointly via `fit()` + `try_approximate()`.
+fn make_parametric_2d_chart() -> spline_approx::Result<SingleChart> {
     let n = 36;
     let t = Array1::linspace(0.0_f64, TAU * 1.5, n);
     let mut xy = Array2::<f64>::zeros((n, 2));
@@ -120,16 +122,13 @@ fn make_parametric_2d_chart() -> SingleChart {
         xy[[i, 1]] = r * ti.sin() + dy;
     }
 
-    let fitted = CubicSmoothingSpline::new(&t, &xy)
+    let spline = CubicSmoothingSpline::new(&t, &xy)
         .with_axis(Axis(0))
         .with_smooth(0.6)
-        .build()
-        .expect("2D trajectory fit succeeds");
+        .fit()?;
 
     let ti = Array1::linspace(0.0_f64, TAU * 1.5, 320);
-    let xyi = fitted
-        .approximate(&ti)
-        .expect("2D trajectory eval succeeds");
+    let xyi = spline.try_approximate(&ti)?;
 
     let raw_pts = Series::new(
         "Noisy waypoints",
@@ -148,11 +147,13 @@ fn make_parametric_2d_chart() -> SingleChart {
             color: Some([30, 136, 229]),
         },
     )
-    .with_points((0..ti.len()).map(|i| PointData::new(xyi[[i, 0]] as f32, xyi[[i, 1]] as f32)));
+    .with_points((0..ti.len()).map(|i| PointData::new(xyi[[0, i]] as f32, xyi[[1, i]] as f32)));
 
-    SingleChart::new("2. Parametric 2-D Trajectory (x(t), y(t))")
-        .series(vec![raw_pts, smooth_path])
-        .x_label("x(t)")
-        .y_label("y(t)")
-        .with_legend_position(LegendPosition::UpperLeft)
+    Ok(
+        SingleChart::new("2. Parametric 2-D Trajectory (x(t), y(t))")
+            .series(vec![raw_pts, smooth_path])
+            .x_label("x(t)")
+            .y_label("y(t)")
+            .with_legend_position(LegendPosition::UpperLeft),
+    )
 }

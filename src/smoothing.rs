@@ -1,13 +1,13 @@
 //! High-level builder for natural cubic smoothing splines.
 
 use ndarray::{
-    Array, Array2, ArrayView, ArrayView1, ArrayView2, AsArray, Axis, CowArray, Dimension,
+    Array, Array1, Array2, ArrayView, ArrayView1, ArrayView2, AsArray, Axis, CowArray, Dimension,
     IntoDimension, Ix2, Slice, s,
 };
 
 use crate::error::{Result, SplineError};
 use crate::linalg::{PentadiagonalLdlt, build_smoothing_bands};
-use crate::spline::{NdSpline, validate_data_sites};
+use crate::spline::{NdSpline, validate_data_sites, validate_eval_sites};
 use crate::traits::Real;
 
 /// Builder and evaluator for natural cubic smoothing splines over 1-D or N-D sample arrays.
@@ -109,11 +109,14 @@ where
 
     /// Validates all inputs, fits the cubic smoothing spline, and stores the resulting [`NdSpline`].
     ///
+    /// If you only need the owned [`NdSpline`] (and do not need to keep the builder for reshaped
+    /// N-D evaluation or inspecting [`try_smooth`](Self::try_smooth)), prefer [`fit`](Self::fit).
+    ///
     /// # Errors
     /// Returns a [`SplineError`] if:
     /// - `x` has fewer than 2 points, contains non-finite values, is not strictly increasing, or
     ///   has unrepresentable spacing,
-    /// - `y` is 0-D, contains non-finite values, or does not match `x.len()` along `axis`,
+    /// - `y` is 0-D, empty, contains non-finite values, or does not match `x.len()` along `axis`,
     /// - `axis` is out of bounds for `y.ndim()`,
     /// - `weights` has a mismatched length or contains non-finite / non-positive (`<= 0`) values,
     /// - `smooth` is non-finite or outside `[0, 1]`,
@@ -122,6 +125,34 @@ where
         self.validate_build_param()?;
         self.build_spline()?;
         Ok(self)
+    }
+
+    /// Validates all inputs, fits the natural cubic smoothing spline, and directly returns the
+    /// owned, lifetime-free [`NdSpline<T>`].
+    ///
+    /// This avoids the `build()?.into_spline()` two-step pattern and never requires unwrapping an
+    /// `Option`.
+    ///
+    /// # Errors
+    /// Returns a [`SplineError`] under the same conditions as [`build`](Self::build).
+    ///
+    /// # Examples
+    /// ```
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let x = [0.0_f64, 1.0, 2.0, 3.0, 4.0];
+    /// let y = [0.0_f64, 0.9, 1.8, 3.1, 3.9];
+    ///
+    /// let spline = CubicSmoothingSpline::new(&x, &y)
+    ///     .with_smooth(0.85)
+    ///     .fit()?;
+    ///
+    /// let yi = spline.eval_1d(&[0.5, 1.5, 2.5, 3.5])?;
+    /// assert_eq!(yi.len(), 4);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn fit(self) -> Result<NdSpline<T>> {
+        self.build()?.try_into_spline()
     }
 
     /// Evaluates the fitted spline at query coordinates `xi`.
@@ -146,10 +177,35 @@ where
         self.approximate_values(xi_view)
     }
 
+    /// Evaluates a built 1-D spline (`ndim == 1`) at query coordinates `xi`, returning a flat
+    /// [`Array1<T>`].
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotBuilt`] if [`build`](Self::build) has not been called yet,
+    /// [`SplineError::NotOneDimensional`] if the fitted spline has `ndim != 1`,
+    /// [`SplineError::EmptyEvaluationSites`] if `xi` is empty, or
+    /// [`SplineError::NonFiniteInput`] if `xi` contains `NaN` or `±Inf`.
+    pub fn eval_1d<'xi, X>(&self, xi: X) -> Result<Array1<T>>
+    where
+        T: 'xi,
+        X: AsArray<'xi, T>,
+    {
+        self.try_spline()?.eval_1d(xi)
+    }
+
     /// Borrows the fitted [`NdSpline`], or returns `None` if [`build`](Self::build) has not been called.
     #[must_use]
     pub fn spline(&self) -> Option<&NdSpline<T>> {
         self.spline.as_ref()
+    }
+
+    /// Borrows the fitted [`NdSpline`], returning [`SplineError::NotBuilt`] if [`build`](Self::build)
+    /// has not been called yet.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotBuilt`] when called on an unbuilt builder.
+    pub fn try_spline(&self) -> Result<&NdSpline<T>> {
+        self.spline.as_ref().ok_or(SplineError::NotBuilt)
     }
 
     /// Consumes the builder and returns the owned, lifetime-free [`NdSpline`], if built.
@@ -161,10 +217,28 @@ where
         self.spline
     }
 
+    /// Consumes the builder and returns the owned, lifetime-free [`NdSpline`], or
+    /// [`SplineError::NotBuilt`] if [`build`](Self::build) has not been called yet.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotBuilt`] when called on an unbuilt builder.
+    pub fn try_into_spline(self) -> Result<NdSpline<T>> {
+        self.spline.ok_or(SplineError::NotBuilt)
+    }
+
     /// Returns the smoothing parameter in `[0, 1]`, if set or already estimated by [`build`](Self::build).
     #[must_use]
     pub fn smooth(&self) -> Option<T> {
         self.smooth
+    }
+
+    /// Returns the resolved smoothing parameter in `[0, 1]`, or [`SplineError::NotBuilt`] if
+    /// neither explicitly set nor yet estimated by [`build`](Self::build).
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotBuilt`] if no smoothing parameter is available yet.
+    pub fn try_smooth(&self) -> Result<T> {
+        self.smooth.ok_or(SplineError::NotBuilt)
     }
 
     /// Clears any cached fitted spline when configuration changes.
@@ -179,7 +253,13 @@ where
         };
 
         let mut shape_tmp = self.y.shape().to_owned();
-        shape_tmp[axis.0] = xi.len();
+        let Some(slot) = shape_tmp.get_mut(axis.0) else {
+            return Err(SplineError::AxisOutOfBounds {
+                axis: axis.0,
+                ndim: self.y.ndim(),
+            });
+        };
+        *slot = xi.len();
 
         let shape: D = dim_from_vec(self.y.ndim(), shape_tmp);
         let yi_2d = spline.approximate(xi);
@@ -203,12 +283,19 @@ where
             return Err(SplineError::ZeroDimensionalData);
         }
 
+        if self.y.is_empty() {
+            return Err(SplineError::EmptyData { field: "y" });
+        }
+
         if !self.y.iter().all(|v| v.is_finite()) {
             return Err(SplineError::NonFiniteInput { field: "y" });
         }
 
         let default_axis = Axis(self.y.ndim() - 1);
-        let axis = self.axis.unwrap_or(default_axis);
+        let axis = match self.axis {
+            Some(a) => a,
+            None => default_axis,
+        };
 
         if axis > default_axis {
             return Err(SplineError::AxisOutOfBounds {
@@ -253,13 +340,7 @@ where
 
     /// Validates query coordinates and ensures the spline has already been built.
     fn validate_approximate_param(&self, xi: ArrayView1<'_, T>) -> Result<()> {
-        if xi.is_empty() {
-            return Err(SplineError::EmptyEvaluationSites);
-        }
-
-        if !xi.iter().all(|v| v.is_finite()) {
-            return Err(SplineError::NonFiniteInput { field: "xi" });
-        }
+        validate_eval_sites(xi)?;
 
         if self.spline.is_none() {
             return Err(SplineError::NotBuilt);
@@ -272,7 +353,10 @@ where
     fn build_spline(&mut self) -> Result<()> {
         let breaks = self.x;
         let breaks_shared = breaks.to_owned().into_shared();
-        let axis = self.axis.unwrap_or_else(|| Axis(self.y.ndim() - 1));
+        let axis = match self.axis {
+            Some(a) => a,
+            None => Axis(self.y.ndim().saturating_sub(1)),
+        };
         self.axis = Some(axis);
 
         let y = to_2d(self.y.view(), axis)?;
@@ -492,7 +576,10 @@ where
     V: AsArray<'a, T, D>,
 {
     let data_view = data.into();
-    let axis = axis.unwrap_or_else(|| Axis(data_view.ndim() - 1));
+    let axis = match axis {
+        Some(a) => a,
+        None => Axis(data_view.ndim().saturating_sub(1)),
+    };
 
     let head = data_view.slice_axis(axis, Slice::from(..-1));
     let tail = data_view.slice_axis(axis, Slice::from(1..));
@@ -511,6 +598,12 @@ where
 {
     let data_view = data.into();
     let ndim = data_view.ndim();
+    if ndim == 0 {
+        return Err(SplineError::ZeroDimensionalData);
+    }
+    if axis.0 >= ndim {
+        return Err(SplineError::AxisOutOfBounds { axis: axis.0, ndim });
+    }
 
     let mut axes_tmp: Vec<usize> = (0..ndim).collect();
     axes_tmp.remove(axis.0);
@@ -558,6 +651,12 @@ where
 {
     let shape = shape.into_dimension();
     let ndim = shape.ndim();
+    if ndim == 0 {
+        return Err(SplineError::ZeroDimensionalData);
+    }
+    if axis.0 >= ndim {
+        return Err(SplineError::AxisOutOfBounds { axis: axis.0, ndim });
+    }
 
     let mut new_shape_vec = shape.slice().to_vec();
     new_shape_vec.remove(axis.0);
@@ -572,7 +671,9 @@ where
                 Ok(arr_nd)
             } else {
                 let mut axes_tmp: Vec<usize> = (0..ndim).collect();
-                let end_axis = axes_tmp.pop().unwrap_or(ndim - 1);
+                let Some(end_axis) = axes_tmp.pop() else {
+                    return Err(SplineError::ZeroDimensionalData);
+                };
                 axes_tmp.insert(axis.0, end_axis);
 
                 let axes: D = dim_from_vec(ndim, axes_tmp);

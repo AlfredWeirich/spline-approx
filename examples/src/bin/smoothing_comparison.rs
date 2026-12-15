@@ -1,14 +1,16 @@
 //! Compares cubic smoothing splines across four smoothing regimes (`smooth = 0.0`,
 //! automatic `csaps` heuristic, `smooth = 0.5`, and `smooth = 1.0` exact interpolation).
 //!
-//! Displays a 2×2 interactive [`cartesius::MultiChart`] grid with linked X axes so you can
-//! zoom and hover across all four panels simultaneously.
+//! Displays a 2×2 interactive [`cartesius::MultiChart`] grid across all four smoothing regimes.
 //!
 //! Run with:
 //! ```bash
 //! cargo run -p spline-approx-examples --bin smoothing_comparison
 //! ```
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::error::Error;
 use std::f64::consts::TAU;
 
 use cartesius::{
@@ -19,7 +21,7 @@ use ndarray::Array1;
 use spline_approx::CubicSmoothingSpline;
 
 /// Builds a 2×2 comparison dashboard for different smoothing parameters.
-fn main() -> iced::Result {
+fn main() -> Result<(), Box<dyn Error>> {
     // Deterministic noisy samples around sin(x) + 0.35 * cos(2x).
     let n_samples = 24;
     let x: Vec<f64> = Array1::linspace(0.0, TAU, n_samples).to_vec();
@@ -46,7 +48,7 @@ fn main() -> iced::Result {
         &xi,
         &y_true,
         Some(0.0),
-    );
+    )?;
     let c_auto = build_panel(
         "2. Auto Smoothing (csaps heuristic)",
         &x,
@@ -54,7 +56,7 @@ fn main() -> iced::Result {
         &xi,
         &y_true,
         None,
-    );
+    )?;
     let c_mid = build_panel(
         "3. Balanced Smoothing (smooth = 0.50)",
         &x,
@@ -62,7 +64,7 @@ fn main() -> iced::Result {
         &xi,
         &y_true,
         Some(0.5),
-    );
+    )?;
     let c_interp = build_panel(
         "4. Natural Interpolation (smooth = 1.0)",
         &x,
@@ -70,7 +72,7 @@ fn main() -> iced::Result {
         &xi,
         &y_true,
         Some(1.0),
-    );
+    )?;
 
     let grid = MultiChart::new(vec![
         GridItem::from(c_linear),
@@ -81,7 +83,8 @@ fn main() -> iced::Result {
     .with_columns(2)
     .with_theme(ChartTheme::light());
 
-    run_static("spline-approx — Smoothing Parameter Comparison", grid)
+    run_static("spline-approx — Smoothing Parameter Comparison", grid)?;
+    Ok(())
 }
 
 /// Fits a spline with the given optional `smooth` parameter and returns a plotted tile.
@@ -92,15 +95,15 @@ fn build_panel(
     xi: &Array1<f64>,
     y_true: &[f64],
     smooth: Option<f64>,
-) -> SingleChart {
+) -> spline_approx::Result<SingleChart> {
     let builder = CubicSmoothingSpline::new(x, y);
     let builder = match smooth {
         Some(p) => builder.with_smooth(p),
         None => builder,
     };
-    let fitted = builder.build().expect("valid sample data");
-    let used_p = fitted.smooth().unwrap_or(0.0);
-    let yi = fitted.approximate(xi).expect("valid evaluation sites");
+    let fitted = builder.build()?;
+    let used_p = fitted.try_smooth()?;
+    let yi = fitted.eval_1d(xi)?;
 
     let raw_series = Series::new(
         "Noisy samples",
@@ -142,9 +145,9 @@ fn build_panel(
             .map(|(&xx, &yy)| PointData::new(xx as f32, yy as f32)),
     );
 
-    SingleChart::new(title)
+    Ok(SingleChart::new(title)
         .series(vec![truth_series, raw_series, spline_series])
         .x_label("x")
         .y_label("y")
-        .with_legend_position(LegendPosition::UpperRight)
+        .with_legend_position(LegendPosition::UpperRight))
 }

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `CubicSmoothingSpline::fit()` returning `Result<NdSpline<T>>` directly without an intermediate `Option`.
+- `NdSpline::eval_1d()` and `CubicSmoothingSpline::eval_1d()` returning a flat `Result<Array1<T>>` for 1-D splines without `.row(0)` indexing.
+- `NdSpline::try_approximate()` for validated multi-dimensional evaluation (`Result<Array2<T>>`).
+- Fallible builder accessors `try_spline()`, `try_into_spline()`, and `try_smooth()` returning `Result<_, SplineError>` (`SplineError::NotBuilt`).
+- `SplineError::NotOneDimensional` and `SplineError::EmptyData` error variants.
 - Dedicated `spline-approx-examples` workspace crate (`examples/`, `publish = false`) with five interactive and static plotting examples powered by `cartesius`:
   - `smoothing_comparison`: 2×2 comparison across `smooth = 0.0`, automatic `csaps`, `0.50`, and `1.0`
   - `weighted_and_outliers`: inverse-variance weighted smoothing (`w = 1/σ²`) with `±σ` error bars and residuals
@@ -19,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CHANGELOG.md` and README badges (crates.io, docs.rs, CI, license).
 
 ### Changed
+- **Breaking:** `NdSpline::new()` now returns `Result<Self, SplineError>` instead of panicking on invalid inputs, eliminating all panics/unwraps across the crate and examples (`#![deny(clippy::unwrap_used, clippy::expect_used)]`).
 - Converted the repository into a Cargo workspace so `spline-approx` has no dependency (not even dev-dependency) on `cartesius` or `iced`.
 
 ## [0.3.1] - 2026-12-11

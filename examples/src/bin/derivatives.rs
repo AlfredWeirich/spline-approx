@@ -1,7 +1,7 @@
 //! Demonstrates exact piecewise-polynomial differentiation via [`spline_approx::NdSpline::differentiate`].
 //!
 //! Fits a natural cubic smoothing spline to a damped oscillation `f(x) = exp(-0.25x) * sin(2x)`
-//! and plots three stacked panels:
+//! using `fit()` and `eval_1d()`, and plots three stacked panels:
 //! 1. Raw samples, true signal `f(x)`, and fitted spline `S(x)`
 //! 2. First derivative `S'(x)` compared against analytical `f'(x)`
 //! 3. Second derivative `S''(x)` compared against analytical `f''(x)` (notice natural BCs `S'' = 0` at endpoints)
@@ -10,6 +10,10 @@
 //! ```bash
 //! cargo run -p spline-approx-examples --bin derivatives
 //! ```
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::error::Error;
 
 use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
@@ -36,7 +40,7 @@ fn f_d2(x: f64) -> f64 {
 }
 
 /// Plots `S(x)`, `S'(x)`, and `S''(x)` alongside their analytical references.
-fn main() -> iced::Result {
+fn main() -> Result<(), Box<dyn Error>> {
     let x = Array1::linspace(0.0, 8.0, 45);
     let y: Array1<f64> = x
         .iter()
@@ -44,20 +48,15 @@ fn main() -> iced::Result {
         .map(|(i, &v)| f_val(v) + 0.025 * (i as f64 * 1.9).sin())
         .collect();
 
-    let spline = CubicSmoothingSpline::new(&x, &y)
-        .with_smooth(0.95)
-        .build()
-        .expect("fit succeeds")
-        .into_spline()
-        .expect("spline present");
+    let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(0.95).fit()?;
 
     let d1_spline = spline.differentiate();
     let d2_spline = d1_spline.differentiate();
 
     let xi = Array1::linspace(0.0, 8.0, 300);
-    let s0 = spline.approximate(&xi);
-    let s1 = d1_spline.approximate(&xi);
-    let s2 = d2_spline.approximate(&xi);
+    let s0 = spline.eval_1d(&xi)?;
+    let s1 = d1_spline.eval_1d(&xi)?;
+    let s2 = d2_spline.eval_1d(&xi)?;
 
     // Panel 1: S(x)
     let raw_pts = Series::new(
@@ -84,13 +83,7 @@ fn main() -> iced::Result {
                 1,
             ),
             raw_pts,
-            make_line(
-                "Spline S(x)",
-                &xi,
-                s0.row(0).iter().copied(),
-                [30, 136, 229],
-                3,
-            ),
+            make_line("Spline S(x)", &xi, s0.iter().copied(), [30, 136, 229], 3),
         ])
         .x_label("x")
         .y_label("S(x)")
@@ -106,13 +99,7 @@ fn main() -> iced::Result {
                 [170, 170, 180],
                 1,
             ),
-            make_line(
-                "Spline S'(x)",
-                &xi,
-                s1.row(0).iter().copied(),
-                [0, 150, 136],
-                3,
-            ),
+            make_line("Spline S'(x)", &xi, s1.iter().copied(), [0, 150, 136], 3),
         ])
         .x_label("x")
         .y_label("S'(x)")
@@ -129,13 +116,7 @@ fn main() -> iced::Result {
                     [170, 170, 180],
                     1,
                 ),
-                make_line(
-                    "Spline S''(x)",
-                    &xi,
-                    s2.row(0).iter().copied(),
-                    [142, 36, 170],
-                    3,
-                ),
+                make_line("Spline S''(x)", &xi, s2.iter().copied(), [142, 36, 170], 3),
             ])
             .x_label("x")
             .y_label("S''(x)")
@@ -149,7 +130,8 @@ fn main() -> iced::Result {
     .with_columns(1)
     .with_theme(ChartTheme::light());
 
-    run_static("spline-approx — Exact Spline Derivatives", grid)
+    run_static("spline-approx — Exact Spline Derivatives", grid)?;
+    Ok(())
 }
 
 /// Helper to construct a styled line [`Series`] from `xi` and an iterator of `y` values.

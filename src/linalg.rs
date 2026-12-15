@@ -188,6 +188,21 @@ pub(crate) fn build_smoothing_bands<T: Real>(
     smooth: Option<T>,
 ) -> Result<SmoothingSystem<T>> {
     let pieces = dx.len();
+    if pieces < 2 {
+        return Err(SplineError::TooFewPoints {
+            actual: pieces + 1,
+            minimum: 3,
+        });
+    }
+    if let Some(w) = weights
+        && w.len() != pieces + 1
+    {
+        return Err(SplineError::DimensionMismatch {
+            expected: pieces + 1,
+            actual: w.len(),
+            context: "weights vs x",
+        });
+    }
     let m = pieces - 1; // number of interior knots: N - 2 >= 1
 
     let odx: Vec<T> = dx.iter().map(|&h| T::one() / h).collect();
@@ -295,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pentadiagonal_ldlt_residual_across_sizes() {
+    fn test_pentadiagonal_ldlt_residual_across_sizes() -> Result<()> {
         for m in [1usize, 2, 3, 5, 50] {
             let diag: Vec<f64> = (0..m).map(|i| 10.0 + (i % 4) as f64).collect();
             let sub1: Vec<f64> = (0..m.saturating_sub(1))
@@ -308,8 +323,8 @@ mod tests {
             let rhs_orig: Vec<f64> = (0..m).map(|i| ((i as f64) * 0.7).sin() + 1.0).collect();
             let mut x = rhs_orig.clone();
 
-            let ldlt = PentadiagonalLdlt::factorize(&diag, &sub1, &sub2).unwrap();
-            ldlt.solve_in_place(&mut x).unwrap();
+            let ldlt = PentadiagonalLdlt::factorize(&diag, &sub1, &sub2)?;
+            ldlt.solve_in_place(&mut x)?;
 
             let ax = matvec_pentadiagonal(&diag, &sub1, &sub2, &x);
             let max_res = ax
@@ -323,6 +338,7 @@ mod tests {
                 "residual too large for m={m}: max_res={max_res}"
             );
         }
+        Ok(())
     }
 
     #[test]

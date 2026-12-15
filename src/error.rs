@@ -44,6 +44,21 @@ pub enum SplineError {
     #[error("`y` has zero dimensionality; expected at least 1 axis")]
     ZeroDimensionalData,
 
+    /// An input array or coefficient matrix contains zero elements (e.g. a zero-length axis).
+    #[error("input `{field}` must not be empty")]
+    EmptyData {
+        /// Name of the empty input parameter.
+        field: &'static str,
+    },
+
+    /// A 1-D evaluation method (such as [`NdSpline::eval_1d`](crate::NdSpline::eval_1d)) was
+    /// called on a spline whose output dimension `ndim` is not `1`.
+    #[error("expected a 1-D spline (ndim == 1), but spline has ndim == {ndim}")]
+    NotOneDimensional {
+        /// Actual number of output dimensions of the spline.
+        ndim: usize,
+    },
+
     /// Specified sample `axis` exceeds the number of dimensions of `y`.
     #[error("axis {axis} is out of bounds for `y` with {ndim} dimensions")]
     AxisOutOfBounds {
@@ -88,8 +103,8 @@ pub enum SplineError {
     #[error("evaluation sites `xi` must contain at least 1 element")]
     EmptyEvaluationSites,
 
-    /// `approximate` was called on a builder before `build()` succeeded.
-    #[error("spline has not been built yet; call `build()` first")]
+    /// A builder accessor or evaluation method was called before `build()` succeeded.
+    #[error("spline has not been built yet; call `build()` or `fit()` first")]
     NotBuilt,
 
     /// Numerical failure in the linear system solver or regression fallback.

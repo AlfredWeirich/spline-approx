@@ -4,7 +4,8 @@
 //! - [`CubicSmoothingSpline`]: a builder for fitting weighted or unweighted 1-D and N-D natural
 //!   cubic smoothing splines along any array axis,
 //! - [`NdSpline`]: a lifetime-free, owned (`Send + Sync + 'static`) piecewise-polynomial spline
-//!   supporting fast evaluation and differentiation,
+//!   supporting fast 1-D ([`NdSpline::eval_1d`]) and N-D ([`NdSpline::approximate`],
+//!   [`NdSpline::try_approximate`]) evaluation and exact polynomial differentiation,
 //! - [`SplineError`] (also aliased as [`CsapsError`]): structured error reporting for validation,
 //!   reshaping, and numerical solver failures.
 //!
@@ -30,51 +31,53 @@
 //!
 //! ## Quickstart
 //!
-//! ### 1-D Smoothing and Evaluation
+//! ### 1-D Smoothing with `fit()` and `eval_1d()`
 //! ```
 //! use spline_approx::CubicSmoothingSpline;
 //!
 //! let x = vec![0.0_f64, 1.0, 2.0, 3.0, 4.0];
 //! let y = vec![0.0_f64, 0.9, 1.8, 3.1, 3.9];
 //!
-//! let fitted = CubicSmoothingSpline::new(&x, &y)
+//! let spline = CubicSmoothingSpline::new(&x, &y)
 //!     .with_smooth(0.85)
-//!     .build()?;
+//!     .fit()?;
 //!
 //! let xi = vec![0.5, 1.5, 2.5, 3.5];
-//! let yi = fitted.approximate(&xi)?;
+//! let yi = spline.eval_1d(&xi)?;
 //! assert_eq!(yi.len(), 4);
 //! # Ok::<(), spline_approx::SplineError>(())
 //! ```
 //!
 //! ### Multi-Dimensional Fitting Along Any Axis & Owned `NdSpline`
 //! ```
-//! use ndarray::{array, Array2, Axis};
+//! use ndarray::{array, Axis};
 //! use spline_approx::{CubicSmoothingSpline, NdSpline};
 //!
 //! fn fit_and_return() -> spline_approx::Result<NdSpline<f64>> {
 //!     let x = array![0.0, 1.0, 2.0, 3.0];
 //!     // 2 curves stored column-wise: samples along Axis(0)
-//!     let y = Array2::from_shape_vec((4, 2), vec![
-//!         0.0, 1.0,
-//!         1.0, 2.0,
-//!         4.0, 5.0,
-//!         9.0, 10.0,
-//!     ]).unwrap();
+//!     let y = array![
+//!         [0.0, 1.0],
+//!         [1.0, 2.0],
+//!         [4.0, 5.0],
+//!         [9.0, 10.0],
+//!     ];
 //!
-//!     let built = CubicSmoothingSpline::new(&x, &y)
+//!     CubicSmoothingSpline::new(&x, &y)
 //!         .with_axis(Axis(0))
 //!         .with_smooth(1.0)
-//!         .build()?;
-//!     Ok(built.into_spline().unwrap())
+//!         .fit()
 //! }
 //!
 //! let spline = fit_and_return()?;
 //! let deriv = spline.differentiate();
-//! let dy = deriv.approximate(&[1.5]);
+//! let dy = deriv.try_approximate(&[1.5])?;
 //! assert_eq!(dy.shape(), &[2, 1]);
 //! # Ok::<(), spline_approx::SplineError>(())
 //! ```
+
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(not(test), deny(clippy::panic))]
 
 mod error;
 mod linalg;
@@ -90,7 +93,7 @@ pub use crate::traits::Real;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array1, Array2, Array3, Axis, s};
+    use ndarray::{Array1, Array2, Array3, Axis, array, s};
 
     fn assert_close(a: f64, b: f64, tol: f64, ctx: &str) {
         assert!(
@@ -103,65 +106,126 @@ mod tests {
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 
     #[test]
-    fn test_nd_spline_is_send_sync_static_and_returnable() {
+    fn test_nd_spline_is_send_sync_static_and_returnable() -> Result<()> {
         assert_send_sync_static::<NdSpline<f64>>();
         assert_send_sync_static::<NdSpline<f32>>();
 
-        fn make_local_spline() -> NdSpline<f64> {
+        fn make_local_spline() -> Result<NdSpline<f64>> {
             let x = vec![0.0, 1.0, 2.0, 3.0, 4.0];
             let y = vec![0.0, 1.0, 4.0, 9.0, 16.0];
-            CubicSmoothingSpline::new(&x, &y)
-                .with_smooth(0.9)
-                .build()
-                .unwrap()
-                .into_spline()
-                .unwrap()
+            CubicSmoothingSpline::new(&x, &y).with_smooth(0.9).fit()
         }
 
-        let sp = make_local_spline();
+        let sp = make_local_spline()?;
         let d1 = sp.differentiate();
         let d2 = d1.differentiate();
-        let vals = d2.approximate(&[1.5, 2.5]);
-        assert_eq!(vals.shape(), &[1, 2]);
+        let vals = d2.eval_1d(&[1.5, 2.5])?;
+        assert_eq!(vals.len(), 2);
+        Ok(())
     }
 
     #[test]
-    fn test_interpolation_smooth_one_and_natural_bc() {
+    fn test_fit_and_eval_1d_and_no_panic_constructors() -> Result<()> {
+        let x = [0.0_f64, 1.0, 2.5, 4.0];
+        let y = [1.0_f64, 2.0, 5.25, 17.0];
+
+        let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+        let xi = [0.0, 0.5, 1.0, 2.0, 2.5, 4.0, 4.5];
+        let yi_1d = spline.eval_1d(&xi)?;
+        let yi_2d = spline.try_approximate(&xi)?;
+        assert_eq!(yi_1d.len(), xi.len());
+        for i in 0..xi.len() {
+            assert_close(yi_1d[i], yi_2d[[0, i]], 1e-12, "eval_1d vs try_approximate");
+        }
+
+        // Unsorted evaluation queries on eval_1d must match pointwise results.
+        let unsorted = [3.5, 0.2, 2.5, -0.5, 1.1];
+        let yi_unsorted = spline.eval_1d(&unsorted)?;
+        for (i, &xq) in unsorted.iter().enumerate() {
+            let single = spline.eval_1d(&[xq])?[0];
+            assert_close(yi_unsorted[i], single, 1e-12, "eval_1d unsorted");
+        }
+
+        // Builder eval_1d convenience method and fallible accessors.
+        let built = CubicSmoothingSpline::new(&x, &y).with_smooth(0.8).build()?;
+        assert_close(built.try_smooth()?, 0.8, 1e-12, "try_smooth");
+        let via_builder = built.eval_1d(&xi)?;
+        let via_spline = built.try_spline()?.eval_1d(&xi)?;
+        for i in 0..xi.len() {
+            assert_close(
+                via_builder[i],
+                via_spline[i],
+                1e-12,
+                "builder vs spline eval_1d",
+            );
+        }
+
+        // Multi-dimensional spline must reject eval_1d with NotOneDimensional.
+        let y2 = array![[0.0_f64, 1.0], [1.0, 2.0], [4.0, 5.0], [9.0, 10.0]];
+        let sp2 = CubicSmoothingSpline::new(&x, &y2)
+            .with_axis(Axis(0))
+            .fit()?;
+        assert!(matches!(
+            sp2.eval_1d(&[1.0]),
+            Err(SplineError::NotOneDimensional { ndim: 2 })
+        ));
+
+        // NdSpline::new returns Result errors instead of panicking.
+        assert!(matches!(
+            NdSpline::new(&[1.0_f64], Array2::zeros((1, 4))),
+            Err(SplineError::TooFewPoints {
+                actual: 1,
+                minimum: 2
+            })
+        ));
+        assert!(matches!(
+            NdSpline::new(&[0.0_f64, 1.0], Array2::zeros((0, 4))),
+            Err(SplineError::EmptyData { field: "coeffs" })
+        ));
+
+        // Empty N-D y array (0 rows) is rejected with EmptyData.
+        let empty_y = Array2::<f64>::zeros((0, 4));
+        assert!(matches!(
+            CubicSmoothingSpline::new(&x, &empty_y).fit(),
+            Err(SplineError::EmptyData { field: "y" })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_interpolation_smooth_one_and_natural_bc() -> Result<()> {
         let x = vec![0.0_f64, 0.7, 1.9, 3.1, 4.5, 6.0];
         let y = vec![1.0_f64, -0.5, 2.3, 0.2, -1.1, 3.4];
 
-        let fitted = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(1.0)
-            .build()
-            .unwrap();
+        let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
 
-        let yi = fitted.approximate(&x).unwrap();
+        let yi = spline.eval_1d(&x)?;
         for (i, (&expected, &actual)) in y.iter().zip(yi.iter()).enumerate() {
             assert_close(actual, expected, 1e-11, &format!("node {i}"));
         }
 
         // Verify natural boundary conditions: S''(x_0) == 0 and S''(x_{N-1}) == 0.
-        let d2 = fitted.spline().unwrap().differentiate().differentiate();
+        let d2 = spline.differentiate().differentiate();
         let endpoints = Array1::from_vec(vec![x[0], x[x.len() - 1]]);
-        let d2_vals = d2.approximate(endpoints.view());
-        assert_close(d2_vals[[0, 0]], 0.0, 1e-11, "left natural BC");
-        assert_close(d2_vals[[0, 1]], 0.0, 1e-11, "right natural BC");
+        let d2_vals = d2.eval_1d(endpoints.view())?;
+        assert_close(d2_vals[0], 0.0, 1e-11, "left natural BC");
+        assert_close(d2_vals[1], 0.0, 1e-11, "right natural BC");
+        Ok(())
     }
 
     #[test]
-    fn test_c2_continuity_and_exact_cubic_reproduction() {
+    fn test_c2_continuity_and_exact_cubic_reproduction() -> Result<()> {
         // Non-uniform knot spacing with non-uniform weights and intermediate smooth.
         let x = vec![0.0_f64, 0.4, 1.3, 2.8, 3.1, 5.0];
         let y = vec![1.2_f64, -0.4, 2.1, 0.7, -1.5, 2.8];
         let w = vec![1.0_f64, 2.5, 0.4, 3.0, 1.2, 0.8];
 
-        let fitted = CubicSmoothingSpline::new(&x, &y)
+        let sp = CubicSmoothingSpline::new(&x, &y)
             .with_weights(&w)
             .with_smooth(0.65)
-            .build()
-            .unwrap();
+            .fit()?;
 
-        let sp = fitted.spline().unwrap();
         let d1 = sp.differentiate();
         let d2 = d1.differentiate();
 
@@ -170,32 +234,31 @@ mod tests {
         let eps = 1e-9;
         for &xk in &x[1..x.len() - 1] {
             let lr = [xk - eps, xk + eps];
-            let v0 = sp.approximate(&lr);
-            let v1 = d1.approximate(&lr);
-            let v2 = d2.approximate(&lr);
+            let v0 = sp.eval_1d(&lr)?;
+            let v1 = d1.eval_1d(&lr)?;
+            let v2 = d2.eval_1d(&lr)?;
 
-            assert_close(v0[[0, 0]], v0[[0, 1]], 1e-7, "C0 continuity");
-            assert_close(v1[[0, 0]], v1[[0, 1]], 1e-6, "C1 continuity");
-            assert_close(v2[[0, 0]], v2[[0, 1]], 1e-5, "C2 continuity");
+            assert_close(v0[0], v0[1], 1e-7, "C0 continuity");
+            assert_close(v1[0], v1[1], 1e-6, "C1 continuity");
+            assert_close(v2[0], v2[1], 1e-5, "C2 continuity");
         }
 
-        // Exact reproduction of any quadratic/linear polynomial with S'' == 0 at endpoints,
-        // e.g. a straight line y = 3*x - 2 for any smooth in [0, 1].
+        // Exact reproduction of any straight line y = 3*x - 2 for any smooth in [0, 1].
         let y_lin: Vec<f64> = x.iter().map(|&xi| 3.0 * xi - 2.0).collect();
         let lin_fit = CubicSmoothingSpline::new(&x, &y_lin)
             .with_weights(&w)
             .with_smooth(0.42)
-            .build()
-            .unwrap();
+            .fit()?;
         let q = [0.2, 1.0, 2.5, 4.7];
-        let yq = lin_fit.approximate(&q).unwrap();
+        let yq = lin_fit.eval_1d(&q)?;
         for (&xq, &val) in q.iter().zip(yq.iter()) {
             assert_close(val, 3.0 * xq - 2.0, 1e-11, "linear exactness");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_linear_regression_smooth_zero_unweighted_and_weighted() {
+    fn test_linear_regression_smooth_zero_unweighted_and_weighted() -> Result<()> {
         let x = vec![1.0_f64, 2.0, 3.5, 5.0, 7.0];
         let y = vec![2.1_f64, 3.9, 6.2, 10.5, 13.8];
         let w = vec![1.0_f64, 4.0, 0.5, 2.0, 3.0];
@@ -221,9 +284,8 @@ mod tests {
         let fitted_w = CubicSmoothingSpline::new(&x, &y)
             .with_weights(&w)
             .with_smooth(0.0)
-            .build()
-            .unwrap();
-        let yi_w = fitted_w.approximate(&xi).unwrap();
+            .fit()?;
+        let yi_w = fitted_w.eval_1d(&xi)?;
         for (i, &xq) in xi.iter().enumerate() {
             assert_close(yi_w[i], alpha + beta * xq, 1e-12, &format!("WLS at {i}"));
         }
@@ -240,11 +302,8 @@ mod tests {
         let u_beta = us_xy / us_xx;
         let u_alpha = uy_bar - u_beta * ux_bar;
 
-        let fitted_u = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(0.0)
-            .build()
-            .unwrap();
-        let yi_u = fitted_u.approximate(&xi).unwrap();
+        let fitted_u = CubicSmoothingSpline::new(&x, &y).with_smooth(0.0).fit()?;
+        let yi_u = fitted_u.eval_1d(&xi)?;
         for (i, &xq) in xi.iter().enumerate() {
             assert_close(
                 yi_u[i],
@@ -253,20 +312,18 @@ mod tests {
                 &format!("OLS at {i}"),
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_smooth_zero_f32_large_n_well_conditioned() {
+    fn test_smooth_zero_f32_large_n_well_conditioned() -> Result<()> {
         let n = 120usize;
         let x: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
         let y: Vec<f32> = x.iter().map(|&xi| 2.5 * xi - 1.25).collect();
 
-        let fitted = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(0.0)
-            .build()
-            .unwrap();
+        let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(0.0).fit()?;
         let xi = vec![0.0_f32, 5.5, 11.9];
-        let yi = fitted.approximate(&xi).unwrap();
+        let yi = spline.eval_1d(&xi)?;
         for (&xq, &yq) in xi.iter().zip(yi.iter()) {
             let expected = 2.5 * xq - 1.25;
             assert!(
@@ -274,59 +331,56 @@ mod tests {
                 "f32 smooth=0 failed at {xq}: got {yq}, expected {expected}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_small_point_counts_two_and_three() {
+    fn test_small_point_counts_two_and_three() -> Result<()> {
         // N = 2: linear piece in cubic order-4 layout.
         let x2 = vec![1.0_f64, 3.0];
         let y2 = vec![2.0_f64, 6.0];
         let s2 = CubicSmoothingSpline::new(&x2, &y2)
             .with_smooth(0.4)
-            .build()
-            .unwrap();
+            .build()?;
         assert_eq!(s2.smooth(), Some(0.4));
-        assert_eq!(s2.spline().unwrap().order(), 4);
-        let yi2 = s2.approximate(&[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(s2.try_spline()?.order(), 4);
+        let yi2 = s2.eval_1d(&[1.0, 2.0, 3.0])?;
         assert_close(yi2[0], 2.0, 1e-12, "N=2 left");
         assert_close(yi2[1], 4.0, 1e-12, "N=2 mid");
         assert_close(yi2[2], 6.0, 1e-12, "N=2 right");
 
         // Second derivative of N=2 spline must be 0 without panicking.
-        let d2 = s2.spline().unwrap().differentiate().differentiate();
-        let d2_vals = d2.approximate(&[2.0]);
-        assert_close(d2_vals[[0, 0]], 0.0, 1e-12, "N=2 second deriv");
+        let d2 = s2.try_spline()?.differentiate().differentiate();
+        let d2_vals = d2.eval_1d(&[2.0])?;
+        assert_close(d2_vals[0], 0.0, 1e-12, "N=2 second deriv");
 
         // N = 3: exercises the 1x1 pentadiagonal solver path.
         let x3 = vec![0.0_f64, 1.0, 2.0];
         let y3 = vec![0.0_f64, 1.0, 0.0];
-        let s3 = CubicSmoothingSpline::new(&x3, &y3)
-            .with_smooth(1.0)
-            .build()
-            .unwrap();
-        let yi3 = s3.approximate(&x3).unwrap();
+        let s3 = CubicSmoothingSpline::new(&x3, &y3).with_smooth(1.0).fit()?;
+        let yi3 = s3.eval_1d(&x3)?;
         assert_close(yi3[0], 0.0, 1e-12, "N=3 node 0");
         assert_close(yi3[1], 1.0, 1e-12, "N=3 node 1");
         assert_close(yi3[2], 0.0, 1e-12, "N=3 node 2");
+        Ok(())
     }
 
     #[test]
-    fn test_auto_smooth_getter_and_weights_effect() {
+    fn test_auto_smooth_getter_and_weights_effect() -> Result<()> {
         let x = vec![0.0_f64, 1.0, 2.0, 3.0, 4.0];
         let y = vec![0.0_f64, 2.0, 0.5, 3.0, 4.0];
 
-        let auto = CubicSmoothingSpline::new(&x, &y).build().unwrap();
-        let s = auto.smooth().expect("auto smooth should be stored");
+        let auto = CubicSmoothingSpline::new(&x, &y).build()?;
+        let s = auto.try_smooth()?;
         assert!(s > 0.0 && s < 1.0, "auto smooth {s} out of (0, 1)");
 
         let unit_w = vec![1.0_f64; x.len()];
         let with_unit_w = CubicSmoothingSpline::new(&x, &y)
             .with_weights(&unit_w)
-            .build()
-            .unwrap();
+            .fit()?;
         let xi = vec![0.5_f64, 1.5, 2.5, 3.5];
-        let yi_auto = auto.approximate(&xi).unwrap();
-        let yi_unit = with_unit_w.approximate(&xi).unwrap();
+        let yi_auto = auto.eval_1d(&xi)?;
+        let yi_unit = with_unit_w.eval_1d(&xi)?;
         for i in 0..xi.len() {
             assert_close(yi_unit[i], yi_auto[i], 1e-12, "unit weights equivalence");
         }
@@ -335,22 +389,19 @@ mod tests {
         let weighted = CubicSmoothingSpline::new(&x, &y)
             .with_weights(&heavy_w)
             .with_smooth(0.5)
-            .build()
-            .unwrap();
-        let unweighted = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(0.5)
-            .build()
-            .unwrap();
-        let at_2_w = weighted.approximate(&[2.0]).unwrap()[0];
-        let at_2_u = unweighted.approximate(&[2.0]).unwrap()[0];
+            .fit()?;
+        let unweighted = CubicSmoothingSpline::new(&x, &y).with_smooth(0.5).fit()?;
+        let at_2_w = weighted.eval_1d(&[2.0])?[0];
+        let at_2_u = unweighted.eval_1d(&[2.0])?[0];
         assert!(
             (at_2_w - y[2]).abs() < (at_2_u - y[2]).abs(),
             "high weight did not pull spline closer to y[2]"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_multidim_2d_and_3d_all_axes() {
+    fn test_multidim_2d_and_3d_all_axes() -> Result<()> {
         let x = vec![0.0_f64, 1.0, 2.5, 4.0, 5.0];
         let xi = vec![0.5_f64, 2.0, 3.5];
 
@@ -359,19 +410,16 @@ mod tests {
         let fit_2d_0 = CubicSmoothingSpline::new(&x, &y2_axis0)
             .with_axis(Axis(0))
             .with_smooth(0.7)
-            .build()
-            .unwrap();
-        let res_2d_0 = fit_2d_0.approximate(&xi).unwrap();
+            .build()?;
+        let res_2d_0 = fit_2d_0.approximate(&xi)?;
         assert_eq!(res_2d_0.shape(), &[3, 3]);
 
         for c in 0..3 {
             let col_1d = y2_axis0.column(c).to_owned();
             let expected = CubicSmoothingSpline::new(&x, &col_1d)
                 .with_smooth(0.7)
-                .build()
-                .unwrap()
-                .approximate(&xi)
-                .unwrap();
+                .fit()?
+                .eval_1d(&xi)?;
             for r in 0..xi.len() {
                 assert_close(res_2d_0[[r, c]], expected[r], 1e-11, "2D Axis(0)");
             }
@@ -384,9 +432,8 @@ mod tests {
         let fit_3d_1 = CubicSmoothingSpline::new(&x, &y3)
             .with_axis(Axis(1))
             .with_smooth(0.85)
-            .build()
-            .unwrap();
-        let res_3d_1 = fit_3d_1.approximate(&xi).unwrap();
+            .build()?;
+        let res_3d_1 = fit_3d_1.approximate(&xi)?;
         assert_eq!(res_3d_1.shape(), &[2, 3, 3]);
 
         for a in 0..2 {
@@ -394,27 +441,22 @@ mod tests {
                 let fiber: Array1<f64> = y3.slice(s![a, .., b]).to_owned();
                 let expected = CubicSmoothingSpline::new(&x, &fiber)
                     .with_smooth(0.85)
-                    .build()
-                    .unwrap()
-                    .approximate(&xi)
-                    .unwrap();
+                    .fit()?
+                    .eval_1d(&xi)?;
                 for r in 0..xi.len() {
                     assert_close(res_3d_1[[a, r, b]], expected[r], 1e-11, "3D Axis(1)");
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_differentiate_exact_cubic_and_finite_diff() {
+    fn test_differentiate_exact_cubic_and_finite_diff() -> Result<()> {
         let x: Vec<f64> = (0..=40).map(|i| i as f64 * 0.1).collect();
         let y: Vec<f64> = x.iter().map(|&v| v.sin()).collect();
 
-        let fitted = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(1.0)
-            .build()
-            .unwrap();
-        let sp = fitted.spline().unwrap();
+        let sp = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
         let d1 = sp.differentiate();
         let d2 = d1.differentiate();
         let d3 = d2.differentiate();
@@ -425,48 +467,47 @@ mod tests {
         let q_plus = &q + h;
         let q_minus = &q - h;
 
-        let fd1 = (sp.approximate(&q_plus) - sp.approximate(&q_minus)) / (2.0 * h);
-        let d1_val = d1.approximate(&q);
-        let d2_val = d2.approximate(&q);
-        let d4_val = d4.approximate(&q);
+        let fd1 = (sp.eval_1d(&q_plus)? - sp.eval_1d(&q_minus)?) / (2.0 * h);
+        let d1_val = d1.eval_1d(&q)?;
+        let d2_val = d2.eval_1d(&q)?;
+        let d4_val = d4.eval_1d(&q)?;
 
         for i in 0..q.len() {
-            assert_close(d1_val[[0, i]], fd1[[0, i]], 1e-7, "1st derivative vs FD");
-            assert_close(d1_val[[0, i]], q[i].cos(), 1e-5, "sin' == cos");
-            assert_close(d2_val[[0, i]], -q[i].sin(), 1e-3, "sin'' == -sin");
-            assert_close(d4_val[[0, i]], 0.0, 1e-12, "4th derivative of cubic == 0");
+            assert_close(d1_val[i], fd1[i], 1e-7, "1st derivative vs FD");
+            assert_close(d1_val[i], q[i].cos(), 1e-5, "sin' == cos");
+            assert_close(d2_val[i], -q[i].sin(), 1e-3, "sin'' == -sin");
+            assert_close(d4_val[i], 0.0, 1e-12, "4th derivative of cubic == 0");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_evaluation_edge_cases() {
+    fn test_evaluation_edge_cases() -> Result<()> {
         let x = vec![1.0_f64, 2.0, 3.0, 4.0];
         let y = vec![1.0_f64, 4.0, 9.0, 16.0];
 
-        let fitted = CubicSmoothingSpline::new(&x, &y)
-            .with_smooth(1.0)
-            .build()
-            .unwrap();
-        let sp = fitted.spline().unwrap();
+        let fitted = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).build()?;
+        let sp = fitted.try_spline()?;
 
         let empty: Vec<f64> = vec![];
         let empty_res = sp.approximate(&empty);
         assert_eq!(empty_res.shape(), &[1, 0]);
 
         let unsorted = vec![3.5, 0.0, 2.0, 5.0, 1.0, 4.0];
-        let res_unsorted = fitted.approximate(&unsorted).unwrap();
+        let res_unsorted = fitted.approximate(&unsorted)?;
         for (i, &xq) in unsorted.iter().enumerate() {
-            let single = fitted.approximate(&[xq]).unwrap()[0];
+            let single = fitted.approximate(&[xq])?[0];
             assert_close(res_unsorted[i], single, 1e-12, "unsorted xi consistency");
         }
 
         let special = vec![f64::NEG_INFINITY, f64::NAN, f64::INFINITY];
         let special_res = sp.approximate(&special);
         assert!(special_res[[0, 1]].is_nan());
+        Ok(())
     }
 
     #[test]
-    fn test_structured_validation_errors() {
+    fn test_structured_validation_errors() -> Result<()> {
         assert!(matches!(
             CubicSmoothingSpline::new(&[1.0_f64], &[2.0_f64]).build(),
             Err(SplineError::TooFewPoints {
@@ -564,8 +605,18 @@ mod tests {
             unbuilt.approximate(&[0.5]),
             Err(SplineError::NotBuilt)
         ));
+        assert!(matches!(
+            unbuilt.eval_1d(&[0.5]),
+            Err(SplineError::NotBuilt)
+        ));
+        assert!(matches!(unbuilt.try_spline(), Err(SplineError::NotBuilt)));
+        assert!(matches!(unbuilt.try_smooth(), Err(SplineError::NotBuilt)));
+        assert!(matches!(
+            unbuilt.clone().try_into_spline(),
+            Err(SplineError::NotBuilt)
+        ));
 
-        let built = unbuilt.build().unwrap();
+        let built = unbuilt.build()?;
         assert!(matches!(
             built.approximate(&[f64::NAN]),
             Err(SplineError::NonFiniteInput { field: "xi" })
@@ -574,9 +625,17 @@ mod tests {
             built.approximate(&[f64::INFINITY]),
             Err(SplineError::NonFiniteInput { field: "xi" })
         ));
+        assert!(matches!(
+            built.eval_1d(&[f64::NAN]),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
         let empty: [f64; 0] = [];
         assert!(matches!(
             built.approximate(&empty),
+            Err(SplineError::EmptyEvaluationSites)
+        ));
+        assert!(matches!(
+            built.eval_1d(&empty),
             Err(SplineError::EmptyEvaluationSites)
         ));
 
@@ -596,5 +655,6 @@ mod tests {
             NdSpline::try_new(&breaks_ok, coeffs_bad_cols),
             Err(SplineError::InvalidCoefficients { cols: 5, pieces: 2 })
         ));
+        Ok(())
     }
 }

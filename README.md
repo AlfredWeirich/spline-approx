@@ -18,9 +18,12 @@ Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `n
   numerically well-conditioned `O(N)` weighted linear regression.
 - **Fast native solver**: dedicated `O(N)` symmetric pentadiagonal `L D L^T` solver with zero
   sparse-matrix or thread-pool dependencies (`ndarray`, `num-traits`, `thiserror` only).
-- **Owned, lifetime-free `NdSpline<T>`** (`Send + Sync + 'static`): evaluate at arbitrary query
-  points using binary search + Horner's scheme (`mul_add`) and compute exact polynomial derivatives
-  with `differentiate()`.
+- **Owned, lifetime-free `NdSpline<T>`** (`Send + Sync + 'static`): fit directly via `.fit()?`,
+  evaluate 1-D curves via `.eval_1d(&xi)?` or N-D curves via `.try_approximate(&xi)?` using binary
+  search + Horner's scheme (`mul_add`), and compute exact polynomial derivatives with
+  `differentiate()`.
+- **Panic-free library core**: all constructors, builders, and evaluators validate their inputs
+  and return structured [`SplineError`] results with zero `.unwrap()` / `.expect()` calls.
 
 ## Mathematical Formulation
 
@@ -46,12 +49,12 @@ fn main() -> spline_approx::Result<()> {
     let x = vec![0.0_f64, 1.0, 2.0, 3.0, 4.0];
     let y = vec![0.0_f64, 0.9, 1.8, 3.1, 3.9];
 
-    let fitted = CubicSmoothingSpline::new(&x, &y)
+    let spline = CubicSmoothingSpline::new(&x, &y)
         .with_smooth(0.85)
-        .build()?;
+        .fit()?;
 
     let xi = vec![0.5, 1.5, 2.5, 3.5];
-    let yi = fitted.approximate(&xi)?;
+    let yi = spline.eval_1d(&xi)?;
     println!("Smoothed values: {yi:?}");
     Ok(())
 }
@@ -59,34 +62,28 @@ fn main() -> spline_approx::Result<()> {
 
 ### Multi-Dimensional Fitting & Owned `NdSpline`
 ```rust
-use ndarray::{array, Array2, Axis};
+use ndarray::{array, Axis};
 use spline_approx::{CubicSmoothingSpline, NdSpline};
 
 fn fit_curves() -> spline_approx::Result<NdSpline<f64>> {
     let x = array![0.0, 1.0, 2.0, 3.0];
-    let y = Array2::from_shape_vec(
-        (4, 2),
-        vec![
-            0.0, 1.0,
-            1.0, 2.0,
-            4.0, 5.0,
-            9.0, 10.0,
-        ],
-    )
-    .unwrap();
+    let y = array![
+        [0.0, 1.0],
+        [1.0, 2.0],
+        [4.0, 5.0],
+        [9.0, 10.0],
+    ];
 
-    let built = CubicSmoothingSpline::new(&x, &y)
+    CubicSmoothingSpline::new(&x, &y)
         .with_axis(Axis(0))
         .with_smooth(1.0)
-        .build()?;
-
-    Ok(built.into_spline().unwrap())
+        .fit()
 }
 
 fn main() -> spline_approx::Result<()> {
     let spline = fit_curves()?;
     let first_deriv = spline.differentiate();
-    let dy = first_deriv.approximate(&[1.5]);
+    let dy = first_deriv.try_approximate(&[1.5])?;
     println!("First derivative at x=1.5: {dy:?}");
     Ok(())
 }
