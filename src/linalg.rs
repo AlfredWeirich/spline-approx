@@ -194,14 +194,14 @@ pub(crate) fn build_smoothing_bands<T: Real>(
             minimum: 3,
         });
     }
-    if let Some(w) = weights
-        && w.len() != pieces + 1
-    {
-        return Err(SplineError::DimensionMismatch {
-            expected: pieces + 1,
-            actual: w.len(),
-            context: "weights vs x",
-        });
+    if let Some(w) = weights {
+        if w.len() != pieces + 1 {
+            return Err(SplineError::DimensionMismatch {
+                expected: pieces + 1,
+                actual: w.len(),
+                context: "weights vs x",
+            });
+        }
     }
     let m = pieces - 1; // number of interior knots: N - 2 >= 1
 
