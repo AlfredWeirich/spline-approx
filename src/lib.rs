@@ -5,7 +5,9 @@
 //!   cubic smoothing splines along any array axis,
 //! - [`NdSpline`]: a lifetime-free, owned (`Send + Sync + 'static`) piecewise-polynomial spline
 //!   supporting fast 1-D ([`NdSpline::eval_1d`]) and N-D ([`NdSpline::approximate`],
-//!   [`NdSpline::try_approximate`]) evaluation and exact polynomial differentiation,
+//!   [`NdSpline::try_approximate`]) evaluation, exact polynomial differentiation
+//!   ([`NdSpline::differentiate`], [`NdSpline::differentiate_n`]), antiderivatives
+//!   ([`NdSpline::antiderivative`]) and definite integrals ([`NdSpline::integrate`]),
 //! - [`GridCubicSmoothingSpline`] and [`GridSpline`]: tensor-product natural cubic smoothing
 //!   splines on 2-D surfaces (`z = S(x, y)`), 3-D volumes (`v = S(x, y, z)`), and general N-D
 //!   rectilinear grids with per-axis smoothing, per-axis weights, and exact partial derivatives,
@@ -31,6 +33,28 @@
 //!
 //! > **Note on scale:** For `0 < smooth < 1`, the balance between data fidelity and curvature
 //! > penalty depends on the numerical scale of `x` and `weights`.
+//!
+//! ## Input Requirements
+//!
+//! By default the data sites `x` must be finite and strictly increasing; anything else is reported
+//! as a [`SplineError`]. Call [`CubicSmoothingSpline::with_sorting`] to accept unsorted sites and
+//! to merge duplicated sites into one weight-averaged sample automatically.
+//!
+//! ## Evaluation Semantics: Lenient vs. Strict
+//!
+//! The crate offers two families of evaluators that deliberately treat invalid query sites `xi`
+//! differently:
+//!
+//! | Evaluator | Kind | Empty `xi` | `NaN` in `xi` | `±Inf` in `xi` |
+//! | :--- | :--- | :--- | :--- | :--- |
+//! | [`NdSpline::approximate`] | lenient, infallible | shape `(ndim, 0)` | `NaN` in that column | evaluated, usually non-finite |
+//! | [`NdSpline::try_approximate`], [`NdSpline::eval_1d`] | strict | [`SplineError::EmptyEvaluationSites`] | [`SplineError::NonFiniteInput`] | [`SplineError::NonFiniteInput`] |
+//! | [`CubicSmoothingSpline::approximate`], [`CubicSmoothingSpline::eval_1d`] | strict | same as above | same as above | same as above |
+//! | [`GridSpline::approximate`], [`GridSpline::eval_2d`], [`GridSpline::eval_point`] | strict | same as above | same as above | same as above |
+//!
+//! Use the lenient evaluator in hot loops where `NaN` should simply propagate (for example when
+//! plotting data with gaps); use the strict ones at API boundaries where bad input should be
+//! reported.
 //!
 //! ## Quickstart
 //!
@@ -102,6 +126,29 @@
 //! let dz_dx = surface.differentiate_axis(Axis(0))?;
 //! let slope_at_origin = dz_dx.eval_point(0.0, 0.0)?;
 //! assert!(slope_at_origin.abs() < 1e-10);
+//! # Ok::<(), spline_approx::SplineError>(())
+//! ```
+//!
+//! ### Unsorted / Duplicated Sites, Derivatives & Integrals
+//! ```
+//! use spline_approx::CubicSmoothingSpline;
+//!
+//! // Measurements arrive in arbitrary order and x = 2.0 was measured twice.
+//! let x = [2.0_f64, 0.0, 3.0, 2.0, 1.0, 4.0];
+//! let y = [4.1_f64, 0.0, 9.2, 3.9, 1.1, 15.8];
+//!
+//! let spline = CubicSmoothingSpline::new(&x, &y)
+//!     .with_sorting() // sort + merge duplicates (mean y, summed weights)
+//!     .with_smooth(0.95)
+//!     .fit()?;
+//!
+//! let slope = spline.differentiate_n(1).eval_1d(&[2.0])?[0]; // S'(2)
+//! let curvature = spline.differentiate_n(2).eval_1d(&[2.0])?[0]; // S''(2)
+//! let area = spline.integrate_1d(0.0, 4.0)?; // ∫ S(x) dx over [0, 4]
+//! let cumulative = spline.antiderivative(); // F(x) with F(0) = 0
+//!
+//! assert!(slope > 0.0 && curvature.is_finite() && area > 0.0);
+//! assert!((cumulative.eval_1d(&[4.0])?[0] - area).abs() < 1e-12);
 //! # Ok::<(), spline_approx::SplineError>(())
 //! ```
 
@@ -938,6 +985,412 @@ mod tests {
             Err(SplineError::InvalidCoefficients { cols: 5, pieces: 2 })
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_sorting_sorts_and_merges_duplicates() -> Result<()> {
+        // Unsorted sites with a duplicate at x = 2.0.
+        let xs = [3.0_f64, 1.0, 2.0, 2.0, 0.0, 4.0];
+        let ys = [3.2_f64, 0.8, 2.1, 1.9, 0.1, 3.9];
+
+        // Without sorting the input is rejected.
+        assert!(matches!(
+            CubicSmoothingSpline::new(&xs, &ys).build(),
+            Err(SplineError::NonMonotonicSites)
+        ));
+
+        // Reference: manually sorted data; the duplicates become their mean with summed weight.
+        let x_ref = [0.0_f64, 1.0, 2.0, 3.0, 4.0];
+        let y_ref = [0.1_f64, 0.8, 2.0, 3.2, 3.9];
+        let w_ref = [1.0_f64, 1.0, 2.0, 1.0, 1.0];
+        let q = [0.0_f64, 0.7, 1.5, 2.0, 2.6, 4.0];
+
+        // Explicit smoothing parameters and the automatic (`None`) heuristic must all agree.
+        for smooth in [Some(0.0), Some(0.4), Some(1.0), None] {
+            let mut got = CubicSmoothingSpline::new(&xs, &ys).with_sorting();
+            let mut want = CubicSmoothingSpline::new(&x_ref, &y_ref).with_weights(&w_ref);
+            if let Some(p) = smooth {
+                got = got.with_smooth(p);
+                want = want.with_smooth(p);
+            }
+            let got = got.fit()?;
+            let want = want.fit()?;
+
+            assert_eq!(got.breaks().len(), 5, "unique sites for smooth={smooth:?}");
+            let a = got.eval_1d(&q)?;
+            let b = want.eval_1d(&q)?;
+            for i in 0..q.len() {
+                assert_close(a[i], b[i], 1e-12, "sorting equals manual merge");
+            }
+        }
+
+        // Interpolation passes through the mean of the duplicates.
+        let interp = CubicSmoothingSpline::new(&xs, &ys)
+            .with_sorting()
+            .with_smooth(1.0)
+            .fit()?;
+        assert_close(interp.eval_1d(&[2.0])?[0], 2.0, 1e-12, "mean of duplicates");
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_sorting_weighted_duplicates_and_noop_on_clean_data() -> Result<()> {
+        // Weighted duplicates at x = 2: y = (4*1 + 6*3) / 4 = 5.5 with merged weight 4.
+        let x = [2.0_f64, 0.0, 2.0, 1.0, 3.0];
+        let y = [4.0_f64, 0.0, 6.0, 1.0, 9.0];
+        let w = [1.0_f64, 1.0, 3.0, 2.0, 1.0];
+
+        let got = CubicSmoothingSpline::new(&x, &y)
+            .with_weights(&w)
+            .with_sorting()
+            .with_smooth(0.7)
+            .fit()?;
+        let want = CubicSmoothingSpline::new(&[0.0_f64, 1.0, 2.0, 3.0], &[0.0_f64, 1.0, 5.5, 9.0])
+            .with_weights(&[1.0_f64, 2.0, 4.0, 1.0])
+            .with_smooth(0.7)
+            .fit()?;
+        let q = [0.3_f64, 1.2, 2.0, 2.9];
+        let (a, b) = (got.eval_1d(&q)?, want.eval_1d(&q)?);
+        for i in 0..q.len() {
+            assert_close(a[i], b[i], 1e-12, "weighted duplicate merge");
+        }
+
+        // On already sorted, duplicate-free data `with_sorting` is an exact no-op.
+        let xc = [0.0_f64, 0.5, 1.5, 2.0, 3.5];
+        let yc = [1.0_f64, 0.3, 2.2, 1.8, 0.4];
+        let wc = [1.0_f64, 2.0, 0.5, 1.5, 1.0];
+        let plain = CubicSmoothingSpline::new(&xc, &yc).with_smooth(0.6).fit()?;
+        let sorted = CubicSmoothingSpline::new(&xc, &yc)
+            .with_sorting()
+            .with_smooth(0.6)
+            .fit()?;
+        assert_eq!(plain, sorted);
+        let plain_w = CubicSmoothingSpline::new(&xc, &yc)
+            .with_weights(&wc)
+            .fit()?;
+        let sorted_w = CubicSmoothingSpline::new(&xc, &yc)
+            .with_weights(&wc)
+            .with_sorting()
+            .fit()?;
+        assert_eq!(plain_w, sorted_w);
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_sorting_multidim_and_axis() -> Result<()> {
+        // Two channels stored as rows (samples along the last axis), unsorted with a duplicate.
+        let x = [2.0_f64, 0.0, 3.0, 2.0, 1.0];
+        let y = array![[4.0_f64, 0.0, 9.0, 4.4, 1.0], [1.0, 5.0, -2.0, 1.2, 3.0]];
+        let sp = CubicSmoothingSpline::new(&x, &y)
+            .with_sorting()
+            .with_smooth(0.8)
+            .fit()?;
+        assert_eq!(sp.ndim(), 2);
+
+        let x_ref = [0.0_f64, 1.0, 2.0, 3.0];
+        let w_ref = [1.0_f64, 1.0, 2.0, 1.0];
+        let rows = [[0.0_f64, 1.0, 4.2, 9.0], [5.0, 3.0, 1.1, -2.0]];
+        let q = [0.4_f64, 1.6, 2.5];
+        let got = sp.try_approximate(&q)?;
+        for (r, row) in rows.iter().enumerate() {
+            let want = CubicSmoothingSpline::new(&x_ref, row)
+                .with_weights(&w_ref)
+                .with_smooth(0.8)
+                .fit()?
+                .eval_1d(&q)?;
+            for i in 0..q.len() {
+                assert_close(got[[r, i]], want[i], 1e-12, "row-wise merge");
+            }
+        }
+
+        // Samples along Axis(0): shape (5, 2) must give the same spline.
+        let y_t = y.t().to_owned();
+        let sp_t = CubicSmoothingSpline::new(&x, &y_t)
+            .with_axis(Axis(0))
+            .with_sorting()
+            .with_smooth(0.8)
+            .fit()?;
+        let got_t = sp_t.try_approximate(&q)?;
+        for r in 0..2 {
+            for i in 0..q.len() {
+                assert_close(got_t[[r, i]], got[[r, i]], 1e-12, "Axis(0) layout");
+            }
+        }
+
+        // The builder keeps evaluating with the original N-D shape.
+        let built = CubicSmoothingSpline::new(&x, &y_t)
+            .with_axis(Axis(0))
+            .with_sorting()
+            .build()?;
+        assert_eq!(built.approximate(&q)?.shape(), &[3, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_sorting_validation_errors() -> Result<()> {
+        // NaN / Inf sites are still rejected (before sorting).
+        assert!(matches!(
+            CubicSmoothingSpline::new(&[1.0_f64, f64::NAN, 0.0], &[1.0, 2.0, 3.0])
+                .with_sorting()
+                .build(),
+            Err(SplineError::NonFiniteInput { field: "x" })
+        ));
+        // Fewer than two distinct sites remain.
+        assert!(matches!(
+            CubicSmoothingSpline::new(&[1.0_f64, 1.0, 1.0], &[1.0, 2.0, 3.0])
+                .with_sorting()
+                .build(),
+            Err(SplineError::TooFewPoints {
+                actual: 1,
+                minimum: 2
+            })
+        ));
+        // Length mismatch and invalid weights are still detected.
+        assert!(matches!(
+            CubicSmoothingSpline::new(&[2.0_f64, 1.0, 0.0], &[1.0, 2.0])
+                .with_sorting()
+                .build(),
+            Err(SplineError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            CubicSmoothingSpline::new(&[2.0_f64, 1.0, 0.0], &[1.0, 2.0, 3.0])
+                .with_weights(&[1.0, -1.0, 1.0])
+                .with_sorting()
+                .build(),
+            Err(SplineError::InvalidWeight)
+        ));
+        // Spacing is validated after sorting (here 1e-25 overflows `1/dx^2` in f32).
+        assert!(matches!(
+            CubicSmoothingSpline::new(&[1.0_f32, 0.0, 1e-25], &[1.0_f32, 2.0, 3.0])
+                .with_sorting()
+                .build(),
+            Err(SplineError::InvalidSiteSpacing)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_differentiate_n_matches_repeated_differentiate() -> Result<()> {
+        let x: Vec<f64> = (0..=20).map(|i| i as f64 * 0.25).collect();
+        let y: Vec<f64> = x.iter().map(|&v| (0.8 * v).sin()).collect();
+        let sp = CubicSmoothingSpline::new(&x, &y).with_smooth(0.9).fit()?;
+
+        assert_eq!(sp.differentiate_n(0), sp);
+        assert_eq!(sp.differentiate_n(1), sp.differentiate());
+        assert_eq!(sp.differentiate_n(2), sp.differentiate().differentiate());
+
+        // Third derivative of a cubic is piecewise constant (order 1) but not zero.
+        let d3 = sp.differentiate_n(3);
+        assert_eq!(d3.order(), 1);
+        assert!(d3.coeffs().iter().any(|&c| c != 0.0));
+
+        // From the 4th derivative on, a cubic spline is identically zero (also for huge `n`).
+        for n in [4, 5, 100, usize::MAX] {
+            let dn = sp.differentiate_n(n);
+            assert_eq!(dn.order(), 1, "order for n={n}");
+            assert!(dn.coeffs().iter().all(|&c| c == 0.0), "zero for n={n}");
+        }
+
+        // Exact check on a known cubic p(t) = 1 + 2t + 3t^2 + 4t^3 on [0, 1].
+        let cubic = NdSpline::try_new(&array![0.0_f64, 1.0], array![[4.0_f64, 3.0, 2.0, 1.0]])?;
+        assert_close(
+            cubic.differentiate_n(1).eval_1d(&[0.5])?[0],
+            12.0 * 0.25 + 3.0 + 2.0,
+            1e-12,
+            "p'",
+        );
+        assert_close(
+            cubic.differentiate_n(2).eval_1d(&[0.5])?[0],
+            24.0 * 0.5 + 6.0,
+            1e-12,
+            "p''",
+        );
+        assert_close(
+            cubic.differentiate_n(3).eval_1d(&[0.5])?[0],
+            24.0,
+            1e-12,
+            "p'''",
+        );
+        assert_close(
+            cubic.differentiate_n(4).eval_1d(&[0.5])?[0],
+            0.0,
+            1e-12,
+            "p''''",
+        );
+
+        // Multi-dimensional splines are differentiated per row.
+        let y2 = array![[0.0_f64, 1.0, 4.0, 9.0, 16.0], [1.0, 0.0, 1.0, 0.0, 1.0]];
+        let x5 = [0.0_f64, 1.0, 2.0, 3.0, 4.0];
+        let sp2 = CubicSmoothingSpline::new(&x5, &y2).with_smooth(0.9).fit()?;
+        assert_eq!(sp2.differentiate_n(2), sp2.differentiate().differentiate());
+        Ok(())
+    }
+
+    #[test]
+    fn test_antiderivative_and_integrate_known_polynomials() -> Result<()> {
+        // S(x) = x on [0, 1], S(x) = 1 + 2 (x - 1) on [1, 3] (continuous, order 4 layout).
+        let breaks = array![0.0_f64, 1.0, 3.0];
+        let coeffs = array![[0.0_f64, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 1.0]];
+        let sp = NdSpline::try_new(&breaks, coeffs)?;
+
+        let big_f = sp.antiderivative();
+        assert_eq!(big_f.order(), sp.order() + 1);
+        assert_eq!(big_f.pieces(), sp.pieces());
+        assert_close(big_f.eval_1d(&[0.0])?[0], 0.0, 1e-14, "F(x0) == 0");
+        assert_close(big_f.eval_1d(&[1.0])?[0], 0.5, 1e-14, "F(1)");
+        assert_close(big_f.eval_1d(&[3.0])?[0], 6.5, 1e-14, "F(3)");
+
+        assert_close(sp.integrate_1d(0.0, 3.0)?, 6.5, 1e-13, "full integral");
+        assert_close(sp.integrate_1d(3.0, 0.0)?, -6.5, 1e-13, "reversed bounds");
+        assert_close(sp.integrate_1d(0.5, 2.0)?, 2.375, 1e-13, "spans a knot");
+        assert_close(sp.integrate_1d(1.7, 1.7)?, 0.0, 1e-14, "empty interval");
+        // Extrapolation uses the boundary pieces: S(x) = x left of 0, 1 + 2 (x - 1) right of 3.
+        assert_close(
+            sp.integrate_1d(-1.0, 0.0)?,
+            -0.5,
+            1e-13,
+            "left extrapolation",
+        );
+        assert_close(
+            sp.integrate_1d(3.0, 4.0)?,
+            6.0,
+            1e-13,
+            "right extrapolation",
+        );
+
+        // Additivity: ∫_a^c = ∫_a^b + ∫_b^c for any split point.
+        let (a, b, c) = (-0.4_f64, 1.9, 3.6);
+        assert_close(
+            sp.integrate_1d(a, c)?,
+            sp.integrate_1d(a, b)? + sp.integrate_1d(b, c)?,
+            1e-12,
+            "additivity",
+        );
+
+        // Fundamental theorem: F' == S and F is C^0 across the interior knot.
+        let q = [0.1_f64, 0.9, 1.0, 1.4, 2.8];
+        let s_vals = sp.eval_1d(&q)?;
+        let df_vals = big_f.differentiate().eval_1d(&q)?;
+        for i in 0..q.len() {
+            assert_close(df_vals[i], s_vals[i], 1e-12, "F' == S");
+        }
+        let eps = 1e-9;
+        let around = big_f.eval_1d(&[1.0 - eps, 1.0 + eps])?;
+        assert_close(around[0], around[1], 1e-8, "F continuous at knot");
+        Ok(())
+    }
+
+    #[test]
+    fn test_integrate_fitted_splines_multidim_and_errors() -> Result<()> {
+        // ∫_0^π sin(x) dx = 2; natural boundary conditions match sin'' = 0 at both ends.
+        let x: Vec<f64> = (0..=30)
+            .map(|i| i as f64 * std::f64::consts::PI / 30.0)
+            .collect();
+        let y: Vec<f64> = x.iter().map(|v| v.sin()).collect();
+        let sin_sp = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+        assert_close(
+            sin_sp.integrate_1d(0.0, std::f64::consts::PI)?,
+            2.0,
+            1e-5,
+            "integral of sin over [0, pi]",
+        );
+        assert_close(
+            sin_sp.integrate_1d(0.0, std::f64::consts::FRAC_PI_2)?,
+            1.0,
+            1e-5,
+            "integral of sin over [0, pi/2]",
+        );
+
+        // F' == S on a fitted multi-piece spline.
+        let q = Array1::linspace(0.05_f64, 3.1, 17);
+        let direct = sin_sp.eval_1d(&q)?;
+        let via_f = sin_sp.antiderivative().differentiate().eval_1d(&q)?;
+        for i in 0..q.len() {
+            assert_close(via_f[i], direct[i], 1e-11, "F' == S (fitted)");
+        }
+
+        // Multi-dimensional: rows 2x + 1 and -x + 3 are reproduced exactly by natural splines.
+        let xs = [0.0_f64, 1.0, 2.5, 4.0];
+        let rows = array![[1.0_f64, 3.0, 6.0, 9.0], [3.0, 2.0, 0.5, -1.0]];
+        let sp2 = CubicSmoothingSpline::new(&xs, &rows)
+            .with_smooth(1.0)
+            .fit()?;
+        let areas = sp2.integrate(0.0, 4.0)?;
+        assert_eq!(areas.len(), 2);
+        assert_close(areas[0], 20.0, 1e-12, "integral of 2x + 1");
+        assert_close(areas[1], 4.0, 1e-12, "integral of -x + 3");
+        assert!(matches!(
+            sp2.integrate_1d(0.0, 4.0),
+            Err(SplineError::NotOneDimensional { ndim: 2 })
+        ));
+
+        // Bounds must be finite.
+        assert!(matches!(
+            sin_sp.integrate(f64::NAN, 1.0),
+            Err(SplineError::NonFiniteInput { field: "a" })
+        ));
+        assert!(matches!(
+            sin_sp.integrate_1d(0.0, f64::INFINITY),
+            Err(SplineError::NonFiniteInput { field: "b" })
+        ));
+
+        // The generic implementation also works for f32.
+        let x32 = [0.0_f32, 1.0, 2.0, 4.0];
+        let y32 = [0.0_f32, 2.0, 4.0, 8.0];
+        let sp32 = CubicSmoothingSpline::new(&x32, &y32)
+            .with_smooth(1.0)
+            .fit()?;
+        assert!((sp32.integrate_1d(0.0, 4.0)? - 16.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_nan_semantics_lenient_vs_strict() -> Result<()> {
+        let x = [0.0_f64, 1.0, 2.0, 3.0];
+        let y = [0.0_f64, 1.0, 4.0, 9.0];
+        let built = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).build()?;
+        let sp = built.try_spline()?;
+
+        // Lenient `NdSpline::approximate`: never fails, `NaN` propagates per column.
+        let lenient = sp.approximate(&[0.5, f64::NAN, 2.5]);
+        assert!(lenient[[0, 0]].is_finite());
+        assert!(lenient[[0, 1]].is_nan());
+        assert!(lenient[[0, 2]].is_finite());
+        assert!(!sp.approximate(&[f64::INFINITY])[[0, 0]].is_finite());
+        let empty: [f64; 0] = [];
+        assert_eq!(sp.approximate(&empty).shape(), &[1, 0]);
+
+        // Strict evaluators reject exactly those inputs.
+        let nan_q = [0.5_f64, f64::NAN];
+        assert!(matches!(
+            sp.try_approximate(&nan_q),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            sp.eval_1d(&nan_q),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            built.approximate(&nan_q),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            built.approximate(&[f64::NEG_INFINITY]),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            sp.try_approximate(&empty),
+            Err(SplineError::EmptyEvaluationSites)
+        ));
+
+        // Strict and lenient agree on valid input.
+        let q = [0.25_f64, 1.5, 2.75];
+        let strict = sp.try_approximate(&q)?;
+        let loose = sp.approximate(&q);
+        for i in 0..q.len() {
+            assert_close(strict[[0, i]], loose[[0, i]], 1e-15, "strict == lenient");
+        }
         Ok(())
     }
 }

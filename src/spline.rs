@@ -161,6 +161,136 @@ impl<T: Real> NdSpline<T> {
         Self::from_parts_unchecked(self.breaks.clone(), dc)
     }
 
+    /// Returns the `n`-th derivative spline of `self` (`n = 0` returns a clone).
+    ///
+    /// Each differentiation lowers the polynomial order by one. Once `n >= order` the result is
+    /// the identically zero spline of order `1` (e.g. the 4th derivative of a cubic), so a large
+    /// `n` is cheap and never panics.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let x = array![0.0_f64, 1.0, 2.0, 3.0, 4.0];
+    /// let y = array![0.0_f64, 1.0, 4.0, 9.0, 16.0];
+    /// let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+    ///
+    /// let d2 = spline.differentiate_n(2);
+    /// assert_eq!(d2.order(), 2);
+    ///
+    /// let d4 = spline.differentiate_n(4); // 4th derivative of a cubic
+    /// assert!(d4.eval_1d(&[0.5, 2.5])?.iter().all(|v| *v == 0.0));
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    #[must_use]
+    pub fn differentiate_n(&self, n: usize) -> Self {
+        if n == 0 {
+            return self.clone();
+        }
+        // A PP spline of order `k` is identically zero after `k` derivatives, so any larger
+        // `n` yields the same (zero) result and can be capped.
+        let steps = n.min(self.order.max(1));
+        let mut out = self.differentiate();
+        for _ in 1..steps {
+            out = out.differentiate();
+        }
+        out
+    }
+
+    /// Returns the antiderivative (indefinite integral) `F(x) = ∫_{breaks[0]}^{x} S(t) dt`.
+    ///
+    /// `F` is the inverse operation of [`differentiate`](Self::differentiate): it satisfies
+    /// `F' = S` and is normalised to `F(breaks[0]) = 0`. The result has polynomial order
+    /// `order + 1` (a cubic spline becomes a quartic one), shares the breakpoint buffer in
+    /// `O(1)` and is continuous across all knots. Outside the breakpoint range it is
+    /// extrapolated with the boundary pieces, consistent with [`NdSpline::approximate`].
+    ///
+    /// Typical uses: velocity → distance, power → accumulated energy, density → cumulative
+    /// distribution.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::NdSpline;
+    ///
+    /// // Two pieces: S(x) = x on [0, 1] and S(x) = 1 + 2 (x - 1) on [1, 3].
+    /// let breaks = array![0.0_f64, 1.0, 3.0];
+    /// let coeffs = array![[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 1.0]];
+    /// let spline = NdSpline::try_new(&breaks, coeffs)?;
+    ///
+    /// let big_f = spline.antiderivative();
+    /// assert_eq!(big_f.order(), 5);
+    /// assert!(big_f.eval_1d(&[0.0])?[0].abs() < 1e-12); // F(x_0) = 0
+    /// assert!((big_f.eval_1d(&[3.0])?[0] - 6.5).abs() < 1e-12); // total area
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    #[must_use]
+    pub fn antiderivative(&self) -> Self {
+        let (_, ac) = antiderivative_pp_matrix(
+            self.breaks.view(),
+            self.order,
+            self.pieces,
+            self.coeffs.view(),
+        );
+        Self::from_parts_unchecked(self.breaks.clone(), ac)
+    }
+
+    /// Computes the definite integral `∫_a^b S(x) dx` for every output dimension.
+    ///
+    /// Returns an [`Array1<T>`] of length [`ndim`](Self::ndim). The bounds may lie outside the
+    /// breakpoint range (the boundary pieces are extrapolated, consistent with
+    /// [`NdSpline::approximate`]) and `a > b` yields the negated integral. Internally the integral
+    /// is `F(b) - F(a)` with `F` = [`antiderivative`](Self::antiderivative); if you need many
+    /// integrals of the same spline, build `F` once and evaluate it repeatedly.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NonFiniteInput`] if `a` or `b` is `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::NdSpline;
+    ///
+    /// let breaks = array![0.0_f64, 1.0, 3.0];
+    /// let coeffs = array![[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 1.0]];
+    /// let spline = NdSpline::try_new(&breaks, coeffs)?;
+    ///
+    /// assert!((spline.integrate(0.0, 3.0)?[0] - 6.5).abs() < 1e-12);
+    /// assert!((spline.integrate(3.0, 0.0)?[0] + 6.5).abs() < 1e-12); // reversed bounds
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn integrate(&self, a: T, b: T) -> Result<Array1<T>> {
+        if !a.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "a" });
+        }
+        if !b.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "b" });
+        }
+
+        let antiderivative = self.antiderivative();
+        let bounds = Array1::from_vec(vec![a, b]);
+        let values = antiderivative.approximate(&bounds);
+        Ok(Array1::from_shape_fn(self.ndim, |d| {
+            values[[d, 1]] - values[[d, 0]]
+        }))
+    }
+
+    /// Computes the definite integral `∫_a^b S(x) dx` of a 1-D spline (`ndim == 1`) as a scalar.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotOneDimensional`] if `self.ndim() != 1`, or
+    /// [`SplineError::NonFiniteInput`] if `a` or `b` is `NaN` or `±Inf`.
+    pub fn integrate_1d(&self, a: T, b: T) -> Result<T> {
+        if self.ndim != 1 {
+            return Err(SplineError::NotOneDimensional { ndim: self.ndim });
+        }
+        self.integrate(a, b)?
+            .first()
+            .copied()
+            .ok_or(SplineError::NotOneDimensional { ndim: self.ndim })
+    }
+
     /// Returns the number of output value dimensions (`coeffs.nrows()`).
     #[must_use]
     pub fn ndim(&self) -> usize {
@@ -279,13 +409,45 @@ impl<T: Real> NdSpline<T> {
         Ok(self.approximate(xi_view))
     }
 
-    /// Evaluates the spline at each coordinate in `xi`.
+    /// Evaluates the spline at each coordinate in `xi` (**lenient**, infallible evaluation).
     ///
     /// Piece selection uses binary search with a monotonicity hint (so sorted queries run in
     /// `O(M)` and arbitrary queries in `O(M log pieces)`), followed by Horner evaluation using
     /// fused multiply-add ([`MulAdd::mul_add`]). Points outside `[breaks[0], breaks[pieces]]` are
-    /// extrapolated using the boundary piece, empty `xi` yields shape `(ndim, 0)`, and `NaN`
-    /// queries yield `NaN` in the corresponding output column without panicking.
+    /// extrapolated using the boundary piece.
+    ///
+    /// # Evaluation semantics (lenient vs. strict)
+    /// This method never fails and performs no validation of `xi`:
+    /// - empty `xi` yields an array of shape `(ndim, 0)`,
+    /// - a `NaN` query yields `NaN` in the corresponding output column,
+    /// - `±Inf` queries are *not* rejected; they evaluate the boundary polynomial and typically
+    ///   produce `±Inf` or `NaN`.
+    ///
+    /// The validated counterparts [`NdSpline::try_approximate`], [`NdSpline::eval_1d`],
+    /// [`CubicSmoothingSpline::approximate`](crate::CubicSmoothingSpline::approximate) and
+    /// [`GridSpline::approximate`](crate::GridSpline::approximate) are **strict**: they return
+    /// [`SplineError::EmptyEvaluationSites`] or [`SplineError::NonFiniteInput`] instead.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::{CubicSmoothingSpline, SplineError};
+    ///
+    /// let x = array![0.0_f64, 1.0, 2.0];
+    /// let y = array![0.0_f64, 1.0, 4.0];
+    /// let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+    ///
+    /// // Lenient: NaN propagates, no error.
+    /// let lenient = spline.approximate(&[0.5, f64::NAN]);
+    /// assert!(lenient[[0, 0]].is_finite() && lenient[[0, 1]].is_nan());
+    ///
+    /// // Strict: NaN is rejected.
+    /// assert!(matches!(
+    ///     spline.try_approximate(&[0.5, f64::NAN]),
+    ///     Err(SplineError::NonFiniteInput { field: "xi" })
+    /// ));
+    /// # Ok::<(), SplineError>(())
+    /// ```
     ///
     /// # Arguments
     /// - `xi`: 1-D array or slice of evaluation coordinates.
@@ -334,6 +496,44 @@ pub(crate) fn differentiate_pp_matrix<T: Real>(
     }
 
     (new_order, dc)
+}
+
+/// Integrates a 2-D PP coefficient matrix `(nrows, order * pieces)` piecewise, returning
+/// `(order + 1, antiderivative_coeffs)` with `F(breaks[0]) = 0` and `F` continuous at all knots.
+///
+/// Piece `i` becomes `F_i(t) = C_i + ∫_0^t p_i(s) ds` in the local variable `t = x - breaks[i]`,
+/// where `C_i = F_{i-1}(breaks[i] - breaks[i-1])` carries the accumulated integral.
+pub(crate) fn antiderivative_pp_matrix<T: Real>(
+    breaks: ArrayView1<'_, T>,
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+) -> (usize, Array2<T>) {
+    let nrows = coeffs.nrows();
+    let new_order = order + 1;
+    let mut ac = Array2::<T>::zeros((nrows, new_order * pieces));
+
+    for d in 0..nrows {
+        let mut carry = T::zero();
+        for i in 0..pieces {
+            // Power block `r` (degree `order - 1 - r`) integrates to degree `order - r`.
+            for r in 0..order {
+                let denom = T::from_usize(order - r);
+                ac[[d, r * pieces + i]] = coeffs[[d, r * pieces + i]] / denom;
+            }
+            ac[[d, order * pieces + i]] = carry;
+
+            // The value at this piece's right end becomes the next piece's constant term.
+            let h = breaks[i + 1] - breaks[i];
+            let mut acc = ac[[d, i]];
+            for r in 1..new_order {
+                acc = MulAdd::mul_add(acc, h, ac[[d, r * pieces + i]]);
+            }
+            carry = acc;
+        }
+    }
+
+    (new_order, ac)
 }
 
 /// Evaluates a 2-D PP coefficient matrix `(nrows, order * pieces)` at query coordinates `xi`,

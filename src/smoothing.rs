@@ -1,5 +1,7 @@
 //! High-level builder for natural cubic smoothing splines.
 
+use std::cmp::Ordering;
+
 use ndarray::{
     Array, Array1, Array2, ArrayView, ArrayView1, ArrayView2, AsArray, Axis, CowArray, Dimension,
     IntoDimension, Ix2, Slice, s,
@@ -26,6 +28,15 @@ use crate::traits::Real;
 ///
 /// Note that for intermediate values `0 < p < 1`, the effective smoothing strength depends on
 /// the scale of `x` and `weights`.
+///
+/// By default `x` must be strictly increasing. Call [`with_sorting`](Self::with_sorting) to accept
+/// unsorted sites and merge duplicated sites automatically.
+///
+/// # Evaluation semantics
+/// [`approximate`](Self::approximate) and [`eval_1d`](Self::eval_1d) are **strict**: empty,
+/// `NaN`, or `±Inf` query sites are rejected with a [`SplineError`]. The raw
+/// [`NdSpline::approximate`] is **lenient** (it propagates `NaN` and never fails); see its
+/// documentation for details.
 #[derive(Debug, Clone)]
 pub struct CubicSmoothingSpline<'a, T, D>
 where
@@ -37,6 +48,7 @@ where
     axis: Option<Axis>,
     weights: Option<ArrayView1<'a, T>>,
     smooth: Option<T>,
+    sort_data: bool,
     spline: Option<NdSpline<T>>,
 }
 
@@ -65,6 +77,7 @@ where
             axis: None,
             weights: None,
             smooth: None,
+            sort_data: false,
             spline: None,
         }
     }
@@ -107,6 +120,53 @@ where
         self
     }
 
+    /// Accepts unsorted and/or duplicated data sites `x` by sorting them and merging duplicates
+    /// before fitting.
+    ///
+    /// Without this option, `x` must be strictly increasing and any violation is reported as
+    /// [`SplineError::NonMonotonicSites`]. With sorting enabled:
+    ///
+    /// - `x`, `y` (along the sample axis) and `weights` are permuted consistently so that `x`
+    ///   becomes ascending (the sort is stable),
+    /// - samples with *exactly equal* `x` are merged into one site whose `y` is the
+    ///   weight-weighted mean of the duplicates and whose weight is the **sum** of their weights
+    ///   (each duplicate counts with weight `1.0` when no weights were given). For the
+    ///   least-squares objective this is exactly equivalent to keeping all duplicates as
+    ///   separate samples, up to an additive constant,
+    /// - `NaN` / `±Inf` in `x` is still rejected with [`SplineError::NonFiniteInput`], and
+    ///   sites that are only *nearly* equal (relative spacing below machine epsilon) are still
+    ///   rejected by the usual spacing validation,
+    /// - at least two **distinct** sites must remain, otherwise
+    ///   [`SplineError::TooFewPoints`] is returned.
+    ///
+    /// The caller's input arrays are never modified. Changing this option invalidates any
+    /// previously built spline.
+    ///
+    /// # Examples
+    /// ```
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// // Unsorted sites with two repeated measurements at x = 2.0.
+    /// let x = [3.0_f64, 1.0, 2.0, 2.0, 0.0];
+    /// let y = [3.1_f64, 0.9, 2.0, 2.2, 0.1];
+    ///
+    /// let spline = CubicSmoothingSpline::new(&x, &y)
+    ///     .with_sorting()
+    ///     .with_smooth(1.0)
+    ///     .fit()?;
+    ///
+    /// assert_eq!(spline.breaks().len(), 4); // 0, 1, 2, 3
+    /// // Interpolation passes through the mean of the duplicates at x = 2.
+    /// assert!((spline.eval_1d(&[2.0])?[0] - 2.1).abs() < 1e-12);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    #[must_use]
+    pub fn with_sorting(mut self) -> Self {
+        self.invalidate();
+        self.sort_data = true;
+        self
+    }
+
     /// Validates all inputs, fits the cubic smoothing spline, and stores the resulting [`NdSpline`].
     ///
     /// If you only need the owned [`NdSpline`] (and do not need to keep the builder for reshaped
@@ -114,16 +174,25 @@ where
     ///
     /// # Errors
     /// Returns a [`SplineError`] if:
-    /// - `x` has fewer than 2 points, contains non-finite values, is not strictly increasing, or
-    ///   has unrepresentable spacing,
+    /// - `x` has fewer than 2 points (distinct points with [`with_sorting`](Self::with_sorting)),
+    ///   contains non-finite values, is not strictly increasing (unless
+    ///   [`with_sorting`](Self::with_sorting) is enabled), or has unrepresentable spacing,
     /// - `y` is 0-D, empty, contains non-finite values, or does not match `x.len()` along `axis`,
     /// - `axis` is out of bounds for `y.ndim()`,
     /// - `weights` has a mismatched length or contains non-finite / non-positive (`<= 0`) values,
     /// - `smooth` is non-finite or outside `[0, 1]`,
     /// - the linear system solver encounters a numerical failure.
     pub fn build(mut self) -> Result<Self> {
-        self.validate_build_param()?;
-        self.build_spline()?;
+        if self.sort_data {
+            let prepared = self.prepare_sorted_data()?;
+            let weights = prepared.weights.as_ref().map(|w| w.view());
+            self.build_spline(prepared.x.view(), prepared.y.view(), weights)?;
+        } else {
+            self.validate_build_param(false)?;
+            // Views are cheap to clone (no data is copied).
+            let (x, y, weights) = (self.x, self.y.clone(), self.weights);
+            self.build_spline(x, y, weights)?;
+        }
         Ok(self)
     }
 
@@ -155,9 +224,13 @@ where
         self.build()?.try_into_spline()
     }
 
-    /// Evaluates the fitted spline at query coordinates `xi`.
+    /// Evaluates the fitted spline at query coordinates `xi` (**strict** evaluation).
     ///
     /// The returned array preserves the shape of `y`, replacing the sample axis length with `xi.len()`.
+    ///
+    /// Unlike the lenient [`NdSpline::approximate`], which propagates `NaN` and accepts empty
+    /// input, this method validates `xi` and reports problems as errors. Use
+    /// [`try_spline`](Self::try_spline) to reach the lenient raw evaluator if you need it.
     ///
     /// # Arguments
     /// - `xi`: non-empty 1-D array or slice of finite query coordinates.
@@ -267,7 +340,10 @@ where
     }
 
     /// Validates all parameters required before fitting.
-    fn validate_build_param(&self) -> Result<()> {
+    ///
+    /// With `allow_unsorted`, `x` only has to be finite; ordering and spacing are validated
+    /// after sorting and merging in [`prepare_sorted_data`](Self::prepare_sorted_data).
+    fn validate_build_param(&self, allow_unsorted: bool) -> Result<()> {
         let x_size = self.x.len();
 
         if x_size < 2 {
@@ -277,7 +353,13 @@ where
             });
         }
 
-        validate_data_sites(self.x)?;
+        if allow_unsorted {
+            if !self.x.iter().all(|v| v.is_finite()) {
+                return Err(SplineError::NonFiniteInput { field: "x" });
+            }
+        } else {
+            validate_data_sites(self.x)?;
+        }
 
         if self.y.ndim() == 0 {
             return Err(SplineError::ZeroDimensionalData);
@@ -338,6 +420,107 @@ where
         Ok(())
     }
 
+    /// Validates the raw inputs, sorts the sites ascending (stable), and merges duplicated sites
+    /// into weight-averaged samples. See [`with_sorting`](Self::with_sorting).
+    fn prepare_sorted_data(&self) -> Result<PreparedData<T, D>> {
+        self.validate_build_param(true)?;
+
+        let n = self.x.len();
+        let ndim = self.y.ndim();
+        let axis = match self.axis {
+            Some(a) => a,
+            None => Axis(ndim.saturating_sub(1)),
+        };
+
+        // Stable ascending order; all sites are finite so `partial_cmp` is always `Some`.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| match self.x[a].partial_cmp(&self.x[b]) {
+            Some(ord) => ord,
+            None => Ordering::Equal,
+        });
+
+        // Group the indices of exactly equal sites.
+        let mut x_unique: Vec<T> = Vec::with_capacity(n);
+        let mut groups: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for &idx in &order {
+            let xv = self.x[idx];
+            let same_as_last = x_unique.last().is_some_and(|&last| last == xv);
+            if same_as_last {
+                if let Some(group) = groups.last_mut() {
+                    group.push(idx);
+                }
+            } else {
+                x_unique.push(xv);
+                groups.push(vec![idx]);
+            }
+        }
+
+        let m = groups.len();
+        if m < 2 {
+            return Err(SplineError::TooFewPoints {
+                actual: m,
+                minimum: 2,
+            });
+        }
+
+        let weight_at = |i: usize| -> T {
+            match self.weights {
+                Some(w) => w[i],
+                None => T::one(),
+            }
+        };
+
+        // Merged weight = sum of the weights of all duplicates.
+        let mut merged_weights: Vec<T> = Vec::with_capacity(m);
+        for group in &groups {
+            let sum = group.iter().fold(T::zero(), |acc, &i| acc + weight_at(i));
+            if !(sum.is_finite() && sum > T::zero() && (T::one() / sum).is_finite()) {
+                return Err(SplineError::InvalidWeight);
+            }
+            merged_weights.push(sum);
+        }
+
+        // Weighted mean of `y` over every duplicate group, along the sample axis.
+        let y2 = to_2d(self.y.view(), axis)?;
+        let mut merged = Array2::<T>::zeros((y2.nrows(), m));
+        for (g_idx, group) in groups.iter().enumerate() {
+            let mut dst = merged.column_mut(g_idx);
+            if let [only] = group.as_slice() {
+                // Singleton groups are copied verbatim (no rounding from `y * w / w`).
+                dst.assign(&y2.column(*only));
+                continue;
+            }
+            let wsum = merged_weights[g_idx];
+            for &i in group {
+                let wi = weight_at(i);
+                dst.zip_mut_with(&y2.column(i), |d, &s| *d += s * wi);
+            }
+            dst.mapv_inplace(|v| v / wsum);
+        }
+        if !merged.iter().all(|v| v.is_finite()) {
+            return Err(SplineError::NonFiniteInput { field: "y" });
+        }
+
+        let mut shape_vec = self.y.shape().to_vec();
+        if let Some(slot) = shape_vec.get_mut(axis.0) {
+            *slot = m;
+        }
+        let y_sorted: Array<T, D> =
+            from_2d_owned(merged, dim_from_vec::<D>(ndim, shape_vec), axis)?;
+
+        let x_sorted = Array1::from_vec(x_unique);
+        validate_data_sites(x_sorted.view())?;
+
+        let needs_weights = self.weights.is_some() || m < n;
+        let weights = needs_weights.then(|| Array1::from_vec(merged_weights));
+
+        Ok(PreparedData {
+            x: x_sorted,
+            y: y_sorted,
+            weights,
+        })
+    }
+
     /// Validates query coordinates and ensures the spline has already been built.
     fn validate_approximate_param(&self, xi: ArrayView1<'_, T>) -> Result<()> {
         validate_eval_sites(xi)?;
@@ -350,16 +533,23 @@ where
     }
 
     /// Assembles and solves the pentadiagonal smoothing spline equations and recovers `NdSpline`.
-    fn build_spline(&mut self) -> Result<()> {
-        let breaks = self.x;
+    ///
+    /// `breaks`, `y_nd`, and `weights` are the (already validated, strictly increasing) data to
+    /// fit; they are passed explicitly so that sorted/merged copies can be used.
+    fn build_spline(
+        &mut self,
+        breaks: ArrayView1<'_, T>,
+        y_nd: ArrayView<'_, T, D>,
+        weights: Option<ArrayView1<'_, T>>,
+    ) -> Result<()> {
         let breaks_shared = breaks.to_owned().into_shared();
         let axis = match self.axis {
             Some(a) => a,
-            None => Axis(self.y.ndim().saturating_sub(1)),
+            None => Axis(y_nd.ndim().saturating_sub(1)),
         };
         self.axis = Some(axis);
 
-        let y = to_2d(self.y.view(), axis)?;
+        let y = to_2d(y_nd, axis)?;
         let pcount = breaks.len();
 
         // Degenerate case: 2 data sites -> exact line represented in cubic order=4 layout.
@@ -376,18 +566,18 @@ where
 
         // Exact direct solution for smooth == 0.0 avoids O(N^4) ill-conditioning.
         if self.smooth == Some(T::zero()) {
-            let coeffs = fit_weighted_linear(breaks, y.view(), self.weights)?;
+            let coeffs = fit_weighted_linear(breaks, y.view(), weights)?;
             self.spline = Some(NdSpline::from_parts_unchecked(breaks_shared, coeffs));
             return Ok(());
         }
 
         let dx = diff(breaks, None);
-        let system = build_smoothing_bands(dx.view(), self.weights, self.smooth)?;
+        let system = build_smoothing_bands(dx.view(), weights, self.smooth)?;
         let smooth = system.smooth;
 
         // Guard against underflowed automatic smooth == 0.0 falling back cleanly to WLS.
         if smooth == T::zero() {
-            let coeffs = fit_weighted_linear(breaks, y.view(), self.weights)?;
+            let coeffs = fit_weighted_linear(breaks, y.view(), weights)?;
             self.smooth = Some(smooth);
             self.spline = Some(NdSpline::from_parts_unchecked(breaks_shared, coeffs));
             return Ok(());
@@ -418,7 +608,7 @@ where
                 let d2 = diff(&vpad(&d1), Some(Axis(0)));
                 drop(d1);
 
-                let wd2 = match self.weights {
+                let wd2 = match weights {
                     Some(w) => {
                         let scale_factors = w.mapv(|wi| s1 / wi);
                         &d2 * &scale_factors.insert_axis(Axis(1))
@@ -457,6 +647,14 @@ where
 
         Ok(())
     }
+}
+
+/// Owned, sorted, duplicate-merged copy of the fit data produced by
+/// [`CubicSmoothingSpline::with_sorting`].
+struct PreparedData<T: Real, D: Dimension> {
+    x: Array1<T>,
+    y: Array<T, D>,
+    weights: Option<Array1<T>>,
 }
 
 /// Validates that `smooth` is finite and within `[0, 1]`.
