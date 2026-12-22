@@ -8,7 +8,7 @@ version = "0.4.1"
 edition = "2024"
 rust-version = "1.88"
 
-description = "Natural cubic smoothing splines (piecewise polynomial / PP-form) with ndarray"
+description = "1-D and N-D natural cubic smoothing splines (curves & grids, PP-form) with exact derivatives and integration on ndarray."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/spline-approx"
