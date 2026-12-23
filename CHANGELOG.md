@@ -2,21 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1] - 2026-12-16
+
+## [0.4.1] - 2026-12-23
 
 ### Added
 - `CubicSmoothingSpline::with_sorting()`: accepts unsorted data sites and merges duplicated sites (exactly equal `x`) into one sample with the weight-weighted mean `y` and the summed weight; equivalent to keeping every duplicate for the least-squares objective. `NaN`/`±Inf` sites, mismatched lengths, invalid weights and unrepresentable spacing are still rejected, and fewer than two distinct sites yield `SplineError::TooFewPoints`.
-- `NdSpline::differentiate_n(n)` for derivatives of arbitrary order (`n >= order` yields the zero spline of order 1; large `n` is cheap).
+- Zero-allocation point evaluators: `NdSpline::eval_point`, `NdSpline::eval_point_into`, `CubicSmoothingSpline::eval_point`, and `GridSpline::eval_point_nd`.
+- `NdSpline::differentiate_n(n)` for single-allocation derivatives of arbitrary order (`n >= order` yields the zero spline of order 1; large `n` is cheap).
 - `NdSpline::antiderivative()` returning the indefinite integral `F` (`F' = S`, `F(breaks[0]) = 0`, continuous at all knots, order + 1).
-- `NdSpline::integrate(a, b)` (per output dimension) and `NdSpline::integrate_1d(a, b)` for definite integrals, including reversed bounds and extrapolation with the boundary pieces.
+- `NdSpline::integrate(a, b)` (per output dimension) and zero-allocation `NdSpline::integrate_1d(a, b)` for definite integrals directly over the pieces between `a` and `b` (including reversed bounds, boundary-piece extrapolation, and avoiding large-offset cancellation).
+- `GridSpline` calculus parity with `NdSpline`: `GridSpline::differentiate_axis_n`, `GridSpline::antiderivative_axis`, `GridSpline::integrate`, and `GridSpline::<T, Ix2>::integrate_2d`.
+- `#![deny(unsafe_code)]` on the library crate and `documentation` link in `Cargo.toml`.
 - New example `sorting_and_integration`: unsorted sensor log with duplicate timestamps → `with_sorting()` fit, acceleration/jerk via `differentiate_n`, distance via `antiderivative`, and per-interval `integrate_1d` compared against the analytical solution.
 - Crate and README documentation of the lenient vs. strict evaluation semantics (see below).
 
 ### Changed
-- Documented (instead of changed) the `NaN` handling: `NdSpline::approximate` is lenient and infallible (empty `xi` → shape `(ndim, 0)`, `NaN` propagates, `±Inf` is evaluated), while `NdSpline::try_approximate`/`eval_1d`, `CubicSmoothingSpline::approximate`/`eval_1d` and the `GridSpline` evaluators are strict and return `SplineError::EmptyEvaluationSites` / `SplineError::NonFiniteInput`. No behaviour changed, so existing code keeps working.
+- Documented (instead of changed) the `NaN` handling: `NdSpline::approximate` is lenient and infallible (empty `xi` → shape `(ndim, 0)`, `NaN` propagates, `±Inf` is evaluated), while `NdSpline::try_approximate`/`eval_1d`/`eval_point`/`eval_point_into`, `CubicSmoothingSpline::approximate`/`eval_1d`/`eval_point` and the `GridSpline` evaluators are strict and return `SplineError::EmptyEvaluationSites` / `SplineError::NonFiniteInput`. No behaviour changed, so existing code keeps working.
+- `validate_data_sites` now reports `SplineError::InvalidSiteSpacing` instead of `SplineError::NonMonotonicSites` when adjacent sites are strictly ordered but closer than `epsilon * scale` (improving error clarity after `with_sorting()`).
+- Removed redundant query validation in `GridCubicSmoothingSpline::approximate` and replaced manual modulo checks with `usize::is_multiple_of`.
 - Minimum supported Rust version raised to 1.88 (CI MSRV job and `rust-version` updated).
 
 ## [0.4.0] - 2026-12-15

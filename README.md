@@ -15,7 +15,9 @@ Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `n
 - **1-D and N-D smoothing splines** along any chosen array `Axis` via `CubicSmoothingSpline`.
 - **2-D surface & N-D rectilinear grid smoothing** (`z = S(x, y)`, `v = S(x, y, z)`, …) via
   `GridCubicSmoothingSpline` and owned `GridSpline<T, D>`, supporting per-axis smoothing, per-axis
-  weights, zero-allocation 2-D `eval_point`, and exact partial derivatives (`differentiate_axis`).
+  weights, zero-allocation point queries (`eval_point`, `eval_point_nd`), exact partial derivatives
+  (`differentiate_axis`, `differentiate_axis_n`), axis antiderivatives (`antiderivative_axis`), and
+  exact box integration (`integrate`, `integrate_2d`).
 - **Optional pointwise weights** (`w_i > 0`) and smoothing parameter `smooth` in `[0, 1]`
   (automatically estimated via the `csaps` trace-ratio heuristic when omitted).
 - **Exact direct edge cases**: `smooth = 1.0` for natural cubic interpolation, `smooth = 0.0` via
@@ -23,15 +25,18 @@ Natural cubic smoothing splines in piecewise-polynomial (`PP`) form on top of `n
 - **Fast native solver**: dedicated `O(N)` symmetric pentadiagonal `L D L^T` solver with zero
   sparse-matrix or thread-pool dependencies (`ndarray`, `num-traits`, `thiserror` only).
 - **Owned, lifetime-free `NdSpline<T>`** (`Send + Sync + 'static`): fit directly via `.fit()?`,
-  evaluate 1-D curves via `.eval_1d(&xi)?` or N-D curves via `.try_approximate(&xi)?` using binary
-  search + Horner's scheme (`mul_add`).
+  evaluate 1-D curves via `.eval_1d(&xi)?` / zero-allocation `.eval_point(x)?` or N-D curves via
+  `.try_approximate(&xi)?` / `.eval_point_into(x, &mut out)?` using binary search + Horner's scheme
+  (`mul_add`).
 - **Exact calculus in PP form**: derivatives of any order (`differentiate()`, `differentiate_n(n)`),
   the antiderivative / indefinite integral (`antiderivative()`, e.g. velocity → distance) and
-  definite integrals (`integrate(a, b)`, `integrate_1d(a, b)`), all without resampling.
+  direct, zero-allocation definite integrals (`integrate(a, b)`, `integrate_1d(a, b)`), all without
+  resampling.
 - **Messy input accepted on request**: `with_sorting()` sorts unsorted sites and merges duplicated
   sites into one weight-averaged sample (mean `y`, summed weights).
-- **Panic-free library core**: all constructors, builders, and evaluators validate their inputs
-  and return structured [`SplineError`] results with zero `.unwrap()` / `.expect()` calls.
+- **Safe, panic-free library core**: `#![deny(unsafe_code)]` with zero `.unwrap()` / `.expect()`
+  calls; all constructors, builders, and evaluators validate their inputs and return structured
+  [`SplineError`] results.
 
 ## Mathematical Formulation
 
@@ -136,13 +141,13 @@ fn main() -> spline_approx::Result<()> {
         .with_smooth(0.95)
         .fit()?;
 
-    let slope = spline.differentiate_n(1).eval_1d(&[2.0])?[0]; // S'(2)
-    let curvature = spline.differentiate_n(2).eval_1d(&[2.0])?[0]; // S''(2)
+    let slope = spline.differentiate_n(1).eval_point(2.0)?; // S'(2)
+    let curvature = spline.differentiate_n(2).eval_point(2.0)?; // S''(2)
     let area = spline.integrate_1d(0.0, 4.0)?; // ∫ S(x) dx over [0, 4]
     let cumulative = spline.antiderivative(); // F(x) with F(0) = 0
 
     println!("S'(2) = {slope:.3}, S''(2) = {curvature:.3}, area = {area:.3}");
-    println!("F(4) = {:.3}", cumulative.eval_1d(&[4.0])?[0]);
+    println!("F(4) = {:.3}", cumulative.eval_point(4.0)?);
     Ok(())
 }
 ```
@@ -158,7 +163,7 @@ Invalid query sites are treated differently depending on the evaluator:
 | Evaluator | Empty `xi` | `NaN` in `xi` | `±Inf` in `xi` |
 | :--- | :--- | :--- | :--- |
 | `NdSpline::approximate` (lenient, infallible) | shape `(ndim, 0)` | `NaN` in that column | evaluated, usually non-finite |
-| `NdSpline::try_approximate` / `eval_1d`, `CubicSmoothingSpline::approximate` / `eval_1d`, `GridSpline::approximate` / `eval_2d` / `eval_point` (strict) | `EmptyEvaluationSites` | `NonFiniteInput` | `NonFiniteInput` |
+| `NdSpline::try_approximate` / `eval_1d` / `eval_point` / `eval_point_into`, `CubicSmoothingSpline::approximate` / `eval_1d` / `eval_point`, `GridSpline::approximate` / `eval_2d` / `eval_point` / `eval_point_nd` (strict) | `EmptyEvaluationSites` | `NonFiniteInput` | `NonFiniteInput` |
 
 Use the lenient evaluator where `NaN` should simply propagate (e.g. plotting data with gaps) and the
 strict ones at API boundaries where bad input should be reported.

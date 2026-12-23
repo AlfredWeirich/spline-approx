@@ -5,9 +5,11 @@
 //!   natural cubic smoothing splines on regular rectilinear grids of arbitrary dimensionality
 //!   (`2-D` surfaces `z = S(x, y)`, `3-D` volumes `v = S(x, y, z)`, or general `N-D` tensors),
 //! - [`GridSpline`]: an owned, lifetime-free (`Send + Sync + 'static`) tensor-product
-//!   piecewise-polynomial representation supporting fast grid evaluation, zero-allocation 2-D
-//!   point queries ([`GridSpline::eval_point`]), and exact partial derivatives along any axis
-//!   ([`GridSpline::differentiate_axis`]).
+//!   piecewise-polynomial representation supporting fast grid evaluation, zero-allocation point
+//!   queries ([`GridSpline::eval_point`], [`GridSpline::eval_point_nd`]), exact partial
+//!   derivatives ([`GridSpline::differentiate_axis`], [`GridSpline::differentiate_axis_n`]),
+//!   axis antiderivatives ([`GridSpline::antiderivative_axis`]), and exact box integration
+//!   ([`GridSpline::integrate`], [`GridSpline::integrate_2d`]).
 
 use ndarray::{
     ArcArray1, Array, Array2, ArrayView, ArrayView1, AsArray, Axis, Dimension, Ix1, Ix2,
@@ -19,7 +21,8 @@ use crate::smoothing::{
     CubicSmoothingSpline, dim_from_vec, from_2d_owned, to_2d, validate_smooth_value,
 };
 use crate::spline::{
-    differentiate_pp_matrix, eval_pp_matrix, find_piece, validate_data_sites, validate_eval_sites,
+    antiderivative_pp_matrix, differentiate_pp_matrix_n, eval_pp_matrix, find_piece,
+    integrate_pp_matrix, validate_data_sites, validate_eval_sites,
 };
 use crate::traits::Real;
 
@@ -99,8 +102,7 @@ impl<T: Real, D: Dimension> GridSpline<T, D> {
 
             let p_ax = bv.len() - 1;
             let len_ax = coeffs.len_of(Axis(ax));
-            #[allow(clippy::manual_is_multiple_of)]
-            if len_ax == 0 || len_ax % p_ax != 0 {
+            if len_ax == 0 || !len_ax.is_multiple_of(p_ax) {
                 return Err(SplineError::InvalidCoefficients {
                     cols: len_ax,
                     pieces: p_ax,
@@ -226,18 +228,55 @@ impl<T: Real, D: Dimension> GridSpline<T, D> {
     /// # Ok::<(), spline_approx::SplineError>(())
     /// ```
     pub fn differentiate_axis(&self, axis: Axis) -> Result<Self> {
+        self.differentiate_axis_n(axis, 1)
+    }
+
+    /// Returns the `n`-th partial derivative spline `∂^n S / ∂x_{axis}^n` along the specified grid
+    /// `axis` (`n = 0` returns a clone).
+    ///
+    /// Shares all per-axis breakpoint buffers in `O(1)` and lowers `orders[axis]` by `n`. Once
+    /// `n >= orders[axis]`, the result has order `1` along `axis` with identically zero
+    /// coefficients.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::AxisOutOfBounds`] if `axis.index() >= self.ndim()`.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::{Array1, Array2, Axis};
+    /// use spline_approx::GridCubicSmoothingSpline;
+    ///
+    /// let x = Array1::linspace(0.0_f64, 2.0, 6);
+    /// let y = Array1::linspace(0.0_f64, 3.0, 7);
+    /// // z(x, y) = 3*x^2 + 2*y
+    /// let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| 3.0 * x[i] * x[i] + 2.0 * y[j]);
+    ///
+    /// let spline = GridCubicSmoothingSpline::new([&x, &y], &z)
+    ///     .with_smooth(1.0)
+    ///     .fit()?;
+    ///
+    /// let d2z_dx2 = spline.differentiate_axis_n(Axis(0), 2)?;
+    /// assert_eq!(d2z_dx2.orders(), &[2, 4]);
+    /// let d4z_dx4 = spline.differentiate_axis_n(Axis(0), 4)?;
+    /// assert!((d4z_dx4.eval_point(1.0, 1.5)?).abs() < 1e-12);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn differentiate_axis_n(&self, axis: Axis, n: usize) -> Result<Self> {
         if axis.0 >= self.ndim {
             return Err(SplineError::AxisOutOfBounds {
                 axis: axis.0,
                 ndim: self.ndim,
             });
         }
+        if n == 0 {
+            return Ok(self.clone());
+        }
 
         let order_ax = self.orders[axis.0];
         let pieces_ax = self.pieces[axis.0];
 
         let mat_2d = to_2d(self.coeffs.view(), axis)?;
-        let (new_order, dc_2d) = differentiate_pp_matrix(order_ax, pieces_ax, mat_2d.view());
+        let (new_order, dc_2d) = differentiate_pp_matrix_n(order_ax, pieces_ax, mat_2d.view(), n);
 
         let mut target_shape = self.coeffs.shape().to_vec();
         if let Some(slot) = target_shape.get_mut(axis.0) {
@@ -256,6 +295,255 @@ impl<T: Real, D: Dimension> GridSpline<T, D> {
             self.breaks.clone(),
             dc_nd,
         ))
+    }
+
+    /// Returns the partial antiderivative spline along `axis`, normalised to `0` at
+    /// `breaks[axis][0]`:
+    ///
+    /// `F(..., x_{axis}, ...) = ∫_{breaks[axis][0]}^{x_{axis}} S(..., t, ...) dt`.
+    ///
+    /// Shares all per-axis breakpoint buffers in `O(1)` and raises `orders[axis]` by `1`.
+    /// Differentiating the result back along the same `axis` recovers `self`.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::AxisOutOfBounds`] if `axis.index() >= self.ndim()`.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::{Array1, Array2, Axis};
+    /// use spline_approx::GridCubicSmoothingSpline;
+    ///
+    /// let x = Array1::linspace(0.0_f64, 2.0, 5);
+    /// let y = Array1::linspace(0.0_f64, 3.0, 5);
+    /// // z(x, y) = 2*x + y  =>  ∫_0^x z(t, y) dt = x^2 + x*y
+    /// let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| 2.0 * x[i] + y[j]);
+    ///
+    /// let spline = GridCubicSmoothingSpline::new([&x, &y], &z)
+    ///     .with_smooth(1.0)
+    ///     .fit()?;
+    ///
+    /// let fx = spline.antiderivative_axis(Axis(0))?;
+    /// assert_eq!(fx.orders(), &[5, 4]);
+    /// assert!((fx.eval_point(2.0, 1.5)? - (4.0 + 3.0)).abs() < 1e-11);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn antiderivative_axis(&self, axis: Axis) -> Result<Self> {
+        if axis.0 >= self.ndim {
+            return Err(SplineError::AxisOutOfBounds {
+                axis: axis.0,
+                ndim: self.ndim,
+            });
+        }
+
+        let order_ax = self.orders[axis.0];
+        let pieces_ax = self.pieces[axis.0];
+        let breaks_ax = self.breaks[axis.0].view();
+
+        let mat_2d = to_2d(self.coeffs.view(), axis)?;
+        let (new_order, ac_2d) =
+            antiderivative_pp_matrix(breaks_ax, order_ax, pieces_ax, mat_2d.view());
+
+        let mut target_shape = self.coeffs.shape().to_vec();
+        if let Some(slot) = target_shape.get_mut(axis.0) {
+            *slot = new_order * pieces_ax;
+        }
+        let ac_nd = from_2d_owned(ac_2d, dim_from_vec::<D>(self.ndim, target_shape), axis)?;
+
+        let mut new_orders = self.orders.clone();
+        if let Some(slot) = new_orders.get_mut(axis.0) {
+            *slot = new_order;
+        }
+
+        Ok(Self::from_parts_unchecked(
+            new_orders,
+            self.pieces.clone(),
+            self.breaks.clone(),
+            ac_nd,
+        ))
+    }
+
+    /// Computes the exact N-D definite box integral
+    /// `∫_{a_0}^{b_0} ... ∫_{a_{d-1}}^{b_{d-1}} S(x_0, ..., x_{d-1}) dx_0 ... dx_{d-1}`.
+    ///
+    /// Exploits the tensor-product structure by contracting one axis at a time without constructing
+    /// an intermediate antiderivative tensor. Bounds may lie outside the breakpoint range (boundary
+    /// pieces are extrapolated) and reversed bounds (`a_k > b_k`) negate the sign accordingly.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`SplineError::DimensionMismatch`] if `bounds.len() != self.ndim()`,
+    /// - [`SplineError::NonFiniteInput`] if any lower bound `a` or upper bound `b` is non-finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::{Array1, Array2};
+    /// use spline_approx::GridCubicSmoothingSpline;
+    ///
+    /// let x = Array1::linspace(0.0_f64, 2.0, 5);
+    /// let y = Array1::linspace(0.0_f64, 3.0, 6);
+    /// // z(x, y) = 2*x + y  =>  ∫_0^2 ∫_0^3 (2x + y) dy dx = 12 + 9 = 21
+    /// let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| 2.0 * x[i] + y[j]);
+    ///
+    /// let spline = GridCubicSmoothingSpline::new([&x, &y], &z)
+    ///     .with_smooth(1.0)
+    ///     .fit()?;
+    ///
+    /// let vol = spline.integrate(&[(0.0, 2.0), (0.0, 3.0)])?;
+    /// assert!((vol - 21.0).abs() < 1e-11);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn integrate(&self, bounds: &[(T, T)]) -> Result<T> {
+        if self.ndim == 0 {
+            return Err(SplineError::ZeroDimensionalData);
+        }
+        if bounds.len() != self.ndim {
+            return Err(SplineError::DimensionMismatch {
+                expected: self.ndim,
+                actual: bounds.len(),
+                context: "grid integration bounds vs spline dimensions",
+            });
+        }
+        for &(a, b) in bounds {
+            if !a.is_finite() {
+                return Err(SplineError::NonFiniteInput { field: "a" });
+            }
+            if !b.is_finite() {
+                return Err(SplineError::NonFiniteInput { field: "b" });
+            }
+        }
+        if self.orders.contains(&0) || self.pieces.contains(&0) {
+            return Ok(T::zero());
+        }
+
+        // Contract from the trailing C-contiguous axis down to axis 0 so each subsequent step
+        // views the 1-D result as a zero-copy 2-D matrix without permuting.
+        let last_ax = self.ndim - 1;
+        let mat_2d = to_2d(self.coeffs.view(), Axis(last_ax))?;
+        let (a_last, b_last) = bounds[last_ax];
+        let mut current = integrate_pp_matrix(
+            self.breaks[last_ax].view(),
+            self.orders[last_ax],
+            self.pieces[last_ax],
+            mat_2d.view(),
+            a_last,
+            b_last,
+        );
+
+        for ax in (0..last_ax).rev() {
+            let cols = self.orders[ax] * self.pieces[ax];
+            let rows = current.len() / cols;
+            let view_2d = current
+                .view()
+                .into_shape_with_order((rows, cols))
+                .map_err(|source| SplineError::ReshapeTo2d {
+                    input_shape: vec![current.len()],
+                    output_shape: vec![rows, cols],
+                    axis: ax,
+                    source,
+                })?;
+            let (a, b) = bounds[ax];
+            current = integrate_pp_matrix(
+                self.breaks[ax].view(),
+                self.orders[ax],
+                self.pieces[ax],
+                view_2d,
+                a,
+                b,
+            );
+        }
+
+        current
+            .first()
+            .copied()
+            .ok_or(SplineError::ZeroDimensionalData)
+    }
+
+    /// Evaluates the N-D tensor-product spline at a single coordinate point `coords`.
+    ///
+    /// Performs zero heap allocations for fixed-dimensional arrays (`Ix1`..`Ix6`) with up to 8
+    /// axes. Points outside the breakpoint box are extrapolated using the boundary pieces.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`SplineError::DimensionMismatch`] if `coords.len() != self.ndim()`,
+    /// - [`SplineError::NonFiniteInput`] if any coordinate is `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::{Array1, Array3};
+    /// use spline_approx::GridCubicSmoothingSpline;
+    ///
+    /// let x = Array1::linspace(0.0_f64, 2.0, 4);
+    /// let y = Array1::linspace(0.0_f64, 2.0, 4);
+    /// let z = Array1::linspace(0.0_f64, 2.0, 4);
+    /// let v = Array3::from_shape_fn((4, 4, 4), |(i, j, k)| x[i] + 2.0 * y[j] + 3.0 * z[k]);
+    ///
+    /// let vol = GridCubicSmoothingSpline::new([&x, &y, &z], &v)
+    ///     .with_smooth(1.0)
+    ///     .fit()?;
+    ///
+    /// let val = vol.eval_point_nd(&[0.5, 1.0, 1.5])?;
+    /// assert!((val - (0.5 + 2.0 + 4.5)).abs() < 1e-11);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn eval_point_nd(&self, coords: &[T]) -> Result<T> {
+        if self.ndim == 0 {
+            return Err(SplineError::ZeroDimensionalData);
+        }
+        if coords.len() != self.ndim {
+            return Err(SplineError::DimensionMismatch {
+                expected: self.ndim,
+                actual: coords.len(),
+                context: "grid point coordinates vs spline dimensions",
+            });
+        }
+        if !coords.iter().all(|v| v.is_finite()) {
+            return Err(SplineError::NonFiniteInput { field: "xi" });
+        }
+        if self.orders.contains(&0) || self.pieces.contains(&0) {
+            return Ok(T::zero());
+        }
+
+        const STACK_AXES: usize = 8;
+        let mut idx = D::zeros(self.ndim);
+
+        if self.ndim <= STACK_AXES {
+            let mut piece_buf = [0usize; STACK_AXES];
+            let mut t_buf = [T::zero(); STACK_AXES];
+            for ax in 0..self.ndim {
+                let b = self.breaks[ax].view();
+                let p = find_piece(b, self.pieces[ax], coords[ax]);
+                piece_buf[ax] = p;
+                t_buf[ax] = coords[ax] - b[p];
+            }
+            Ok(eval_grid_point_recursive(
+                &self.coeffs.view(),
+                &self.orders,
+                &self.pieces,
+                &piece_buf[..self.ndim],
+                &t_buf[..self.ndim],
+                0,
+                &mut idx,
+            ))
+        } else {
+            let mut piece_buf = Vec::with_capacity(self.ndim);
+            let mut t_buf = Vec::with_capacity(self.ndim);
+            for ax in 0..self.ndim {
+                let b = self.breaks[ax].view();
+                let p = find_piece(b, self.pieces[ax], coords[ax]);
+                piece_buf.push(p);
+                t_buf.push(coords[ax] - b[p]);
+            }
+            Ok(eval_grid_point_recursive(
+                &self.coeffs.view(),
+                &self.orders,
+                &self.pieces,
+                &piece_buf,
+                &t_buf,
+                0,
+                &mut idx,
+            ))
+        }
     }
 
     /// Evaluates the tensor-product spline on the rectilinear Cartesian grid formed by `xi`.
@@ -392,6 +680,49 @@ impl<T: Real> GridSpline<T, Ix2> {
 
         Ok(acc0)
     }
+
+    /// Computes the exact 2-D definite integral `∫_{x0.0}^{x0.1} ∫_{x1.0}^{x1.1} S(x, y) dy dx`.
+    ///
+    /// Convenience wrapper around [`GridSpline::integrate`] for 2-D surface splines.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NonFiniteInput`] if any bound is `NaN` or `±Inf`.
+    pub fn integrate_2d(&self, x0_bounds: (T, T), x1_bounds: (T, T)) -> Result<T> {
+        self.integrate(&[x0_bounds, x1_bounds])
+    }
+}
+
+/// Recursive N-D Horner evaluator over `coeffs` for a single coordinate point.
+fn eval_grid_point_recursive<T: Real, D: Dimension>(
+    coeffs: &ArrayView<'_, T, D>,
+    orders: &[usize],
+    pieces: &[usize],
+    piece_idx: &[usize],
+    local_t: &[T],
+    ax: usize,
+    idx: &mut D,
+) -> T {
+    let order = orders[ax];
+    let n_pieces = pieces[ax];
+    let piece = piece_idx[ax];
+    let t = local_t[ax];
+    let is_last = ax + 1 == orders.len();
+
+    let mut acc = T::zero();
+    for r in 0..order {
+        idx[ax] = r * n_pieces + piece;
+        let val = if is_last {
+            coeffs.get(idx.clone()).copied().unwrap_or_else(T::zero)
+        } else {
+            eval_grid_point_recursive(coeffs, orders, pieces, piece_idx, local_t, ax + 1, idx)
+        };
+        acc = if r == 0 {
+            val
+        } else {
+            MulAdd::mul_add(acc, t, val)
+        };
+    }
+    acc
 }
 
 /// Internal smoothing parameter configuration for [`GridCubicSmoothingSpline`].
@@ -572,18 +903,7 @@ where
         I: IntoIterator<Item = X>,
         X: AsArray<'xi, T, Ix1>,
     {
-        let xi_views: Vec<ArrayView1<'xi, T>> = xi.into_iter().map(Into::into).collect();
-        if xi_views.len() != self.y.ndim() {
-            return Err(SplineError::DimensionMismatch {
-                expected: self.y.ndim(),
-                actual: xi_views.len(),
-                context: "grid evaluation axes xi vs spline dimensions",
-            });
-        }
-        for &xv in &xi_views {
-            validate_eval_sites(xv)?;
-        }
-        self.try_spline()?.eval_grid_views(&xi_views)
+        self.try_spline()?.approximate(xi)
     }
 
     /// Borrows the fitted [`GridSpline`], or returns `None` if [`build`](Self::build) has not been

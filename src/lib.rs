@@ -4,13 +4,19 @@
 //! - [`CubicSmoothingSpline`]: a builder for fitting weighted or unweighted 1-D and N-D natural
 //!   cubic smoothing splines along any array axis,
 //! - [`NdSpline`]: a lifetime-free, owned (`Send + Sync + 'static`) piecewise-polynomial spline
-//!   supporting fast 1-D ([`NdSpline::eval_1d`]) and N-D ([`NdSpline::approximate`],
-//!   [`NdSpline::try_approximate`]) evaluation, exact polynomial differentiation
+//!   supporting fast 1-D ([`NdSpline::eval_1d`], zero-allocation [`NdSpline::eval_point`]) and
+//!   N-D ([`NdSpline::approximate`], [`NdSpline::try_approximate`],
+//!   [`NdSpline::eval_point_into`]) evaluation, exact polynomial differentiation
 //!   ([`NdSpline::differentiate`], [`NdSpline::differentiate_n`]), antiderivatives
-//!   ([`NdSpline::antiderivative`]) and definite integrals ([`NdSpline::integrate`]),
+//!   ([`NdSpline::antiderivative`]) and direct definite integrals ([`NdSpline::integrate`],
+//!   [`NdSpline::integrate_1d`]),
 //! - [`GridCubicSmoothingSpline`] and [`GridSpline`]: tensor-product natural cubic smoothing
 //!   splines on 2-D surfaces (`z = S(x, y)`), 3-D volumes (`v = S(x, y, z)`), and general N-D
-//!   rectilinear grids with per-axis smoothing, per-axis weights, and exact partial derivatives,
+//!   rectilinear grids with per-axis smoothing, per-axis weights, zero-allocation point queries
+//!   ([`GridSpline::eval_point`], [`GridSpline::eval_point_nd`]), exact partial derivatives
+//!   ([`GridSpline::differentiate_axis`], [`GridSpline::differentiate_axis_n`]), axis
+//!   antiderivatives ([`GridSpline::antiderivative_axis`]), and exact box integration
+//!   ([`GridSpline::integrate`], [`GridSpline::integrate_2d`]),
 //! - [`SplineError`] (also aliased as [`CsapsError`]): structured error reporting for validation,
 //!   reshaping, and numerical solver failures.
 //!
@@ -48,9 +54,9 @@
 //! | Evaluator | Kind | Empty `xi` | `NaN` in `xi` | `±Inf` in `xi` |
 //! | :--- | :--- | :--- | :--- | :--- |
 //! | [`NdSpline::approximate`] | lenient, infallible | shape `(ndim, 0)` | `NaN` in that column | evaluated, usually non-finite |
-//! | [`NdSpline::try_approximate`], [`NdSpline::eval_1d`] | strict | [`SplineError::EmptyEvaluationSites`] | [`SplineError::NonFiniteInput`] | [`SplineError::NonFiniteInput`] |
-//! | [`CubicSmoothingSpline::approximate`], [`CubicSmoothingSpline::eval_1d`] | strict | same as above | same as above | same as above |
-//! | [`GridSpline::approximate`], [`GridSpline::eval_2d`], [`GridSpline::eval_point`] | strict | same as above | same as above | same as above |
+//! | [`NdSpline::try_approximate`], [`NdSpline::eval_1d`], [`NdSpline::eval_point`], [`NdSpline::eval_point_into`] | strict | [`SplineError::EmptyEvaluationSites`] | [`SplineError::NonFiniteInput`] | [`SplineError::NonFiniteInput`] |
+//! | [`CubicSmoothingSpline::approximate`], [`CubicSmoothingSpline::eval_1d`], [`CubicSmoothingSpline::eval_point`] | strict | same as above | same as above | same as above |
+//! | [`GridSpline::approximate`], [`GridSpline::eval_2d`], [`GridSpline::eval_point`], [`GridSpline::eval_point_nd`] | strict | same as above | same as above | same as above |
 //!
 //! Use the lenient evaluator in hot loops where `NaN` should simply propagate (for example when
 //! plotting data with gaps); use the strict ones at API boundaries where bad input should be
@@ -142,16 +148,17 @@
 //!     .with_smooth(0.95)
 //!     .fit()?;
 //!
-//! let slope = spline.differentiate_n(1).eval_1d(&[2.0])?[0]; // S'(2)
-//! let curvature = spline.differentiate_n(2).eval_1d(&[2.0])?[0]; // S''(2)
+//! let slope = spline.differentiate_n(1).eval_point(2.0)?; // S'(2)
+//! let curvature = spline.differentiate_n(2).eval_point(2.0)?; // S''(2)
 //! let area = spline.integrate_1d(0.0, 4.0)?; // ∫ S(x) dx over [0, 4]
 //! let cumulative = spline.antiderivative(); // F(x) with F(0) = 0
 //!
 //! assert!(slope > 0.0 && curvature.is_finite() && area > 0.0);
-//! assert!((cumulative.eval_1d(&[4.0])?[0] - area).abs() < 1e-12);
+//! assert!((cumulative.eval_point(4.0)? - area).abs() < 1e-12);
 //! # Ok::<(), spline_approx::SplineError>(())
 //! ```
 
+#![deny(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![cfg_attr(not(test), deny(clippy::panic))]
 
@@ -1392,5 +1399,265 @@ mod tests {
             assert_close(strict[[0, i]], loose[[0, i]], 1e-15, "strict == lenient");
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_nd_spline_eval_point_and_into() -> Result<()> {
+        // 1-D spline: exact agreement with eval_1d across interior, knots, and extrapolation.
+        let x = [0.0_f64, 1.0, 2.5, 4.0];
+        let y = [0.0_f64, 1.2, 5.1, 14.0];
+        let builder = CubicSmoothingSpline::new(&x, &y).with_smooth(0.9);
+        assert!(matches!(
+            builder.eval_point(1.0),
+            Err(SplineError::NotBuilt)
+        ));
+
+        let built = builder.build()?;
+        let sp = built.try_spline()?;
+        let queries = [-0.5_f64, 0.0, 0.5, 1.0, 2.0, 2.5, 3.7, 4.0, 5.0];
+        let batch = sp.eval_1d(&queries)?;
+        for (i, &q) in queries.iter().enumerate() {
+            assert_close(sp.eval_point(q)?, batch[i], 1e-15, "eval_point == eval_1d");
+            assert_close(
+                built.eval_point(q)?,
+                batch[i],
+                1e-15,
+                "builder eval_point == eval_1d",
+            );
+        }
+        assert!(matches!(
+            sp.eval_point(f64::NAN),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            sp.eval_point(f64::INFINITY),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+
+        // Multi-dimensional spline: eval_point_into matches try_approximate and rejects bad length.
+        let rows = array![[0.0_f64, 1.0, 2.5, 4.0], [1.0, 3.0, 6.0, 9.0]];
+        let sp2 = CubicSmoothingSpline::new(&x, &rows)
+            .with_smooth(1.0)
+            .fit()?;
+        assert!(matches!(
+            sp2.eval_point(1.5),
+            Err(SplineError::NotOneDimensional { ndim: 2 })
+        ));
+
+        let mut buf = [0.0_f64; 2];
+        for &q in &queries {
+            sp2.eval_point_into(q, &mut buf)?;
+            let expected = sp2.try_approximate(&[q])?;
+            assert_close(buf[0], expected[[0, 0]], 1e-15, "eval_point_into[0]");
+            assert_close(buf[1], expected[[1, 0]], 1e-15, "eval_point_into[1]");
+        }
+        let mut short_buf = [0.0_f64; 1];
+        assert!(matches!(
+            sp2.eval_point_into(1.0, &mut short_buf),
+            Err(SplineError::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            sp2.eval_point_into(f64::NAN, &mut buf),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_direct_integrate_avoids_large_offset_cancellation() -> Result<()> {
+        // Piece 0 has huge area (~9.99e14); piece 1 is constant 1.0 on [999, 1000].
+        // Evaluating F(b) - F(a) from breaks[0] would lose all digits of delta = 2^-20 to
+        // catastrophic cancellation, whereas direct piece integration stays exact.
+        let breaks = array![0.0_f64, 999.0, 1000.0];
+        let coeffs = array![[1e12_f64, 1.0]];
+        let sp = NdSpline::try_new(&breaks, coeffs)?;
+
+        let a = 999.0_f64;
+        let delta = 2.0_f64.powi(-20);
+        let b = a + delta;
+        let area = sp.integrate_1d(a, b)?;
+        assert_close(area, delta, 1e-20, "direct sub-interval integration");
+        assert_close(
+            sp.integrate_1d(b, a)?,
+            -delta,
+            1e-20,
+            "reversed sub-interval integration",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_grid_eval_point_nd_and_calculus() -> Result<()> {
+        // 2-D polynomial z(x, y) = 2*x + 3*y + x*y (exact under bilinear / natural cubic smooth=1).
+        let x = Array1::linspace(0.0_f64, 2.0, 5);
+        let y = Array1::linspace(0.0_f64, 3.0, 6);
+        let z = Array2::from_shape_fn((x.len(), y.len()), |(i, j)| {
+            2.0 * x[i] + 3.0 * y[j] + x[i] * y[j]
+        });
+        let surf = GridCubicSmoothingSpline::new([&x, &y], &z)
+            .with_smooth(1.0)
+            .fit()?;
+
+        // eval_point_nd agrees with eval_point.
+        for &(px, py) in &[(-0.2, 0.5), (0.0, 0.0), (0.7, 1.9), (2.0, 3.0), (2.3, 3.5)] {
+            assert_close(
+                surf.eval_point_nd(&[px, py])?,
+                surf.eval_point(px, py)?,
+                1e-14,
+                "2-D eval_point_nd == eval_point",
+            );
+        }
+
+        // differentiate_axis_n matches repeated differentiate_axis and handles n = 0 / n >= order.
+        assert_eq!(surf.differentiate_axis_n(Axis(0), 0)?, surf);
+        assert_eq!(
+            surf.differentiate_axis_n(Axis(0), 2)?,
+            surf.differentiate_axis(Axis(0))?
+                .differentiate_axis(Axis(0))?
+        );
+        let mixed_xy = surf
+            .differentiate_axis_n(Axis(0), 1)?
+            .differentiate_axis_n(Axis(1), 1)?;
+        assert_close(
+            mixed_xy.eval_point(1.1, 1.7)?,
+            1.0,
+            1e-11,
+            "mixed partial ∂²z/∂x∂y == 1",
+        );
+        let zero_d4 = surf.differentiate_axis_n(Axis(0), 4)?;
+        assert_eq!(zero_d4.orders(), &[1, 4]);
+        assert_close(zero_d4.eval_point(1.0, 1.5)?, 0.0, 1e-15, "4th deriv == 0");
+
+        // antiderivative_axis: ∫_0^x (2t + 3y + ty) dt = x^2 + 3xy + 0.5 x^2 y.
+        let fx = surf.antiderivative_axis(Axis(0))?;
+        assert_eq!(fx.orders(), &[5, 4]);
+        assert_close(fx.eval_point(0.0, 2.1)?, 0.0, 1e-13, "Fx(0, y) == 0");
+        let expected_fx = 1.5_f64.powi(2) + 3.0 * 1.5 * 2.2 + 0.5 * 1.5_f64.powi(2) * 2.2;
+        assert_close(fx.eval_point(1.5, 2.2)?, expected_fx, 1e-11, "Fx(1.5, 2.2)");
+        // Fundamental theorem: ∂/∂x (antiderivative_axis(0)) == original.
+        let recovered = fx.differentiate_axis(Axis(0))?;
+        assert_close(
+            recovered.eval_point(1.3, 2.4)?,
+            surf.eval_point(1.3, 2.4)?,
+            1e-11,
+            "d/dx Fx == S",
+        );
+
+        // 2-D box integral: ∫_0^2 ∫_0^3 (2x + 3y + xy) dy dx = 12 + 27 + 9 = 48.
+        assert_close(
+            surf.integrate_2d((0.0, 2.0), (0.0, 3.0))?,
+            48.0,
+            1e-11,
+            "2-D full box",
+        );
+        assert_close(
+            surf.integrate_2d((2.0, 0.0), (0.0, 3.0))?,
+            -48.0,
+            1e-11,
+            "2-D reversed x bounds",
+        );
+        assert_close(
+            surf.integrate_2d((2.0, 0.0), (3.0, 0.0))?,
+            48.0,
+            1e-11,
+            "2-D doubly reversed bounds",
+        );
+        // Additivity across an interior split.
+        let total = surf.integrate_2d((0.2, 1.8), (0.4, 2.7))?;
+        let left = surf.integrate_2d((0.2, 1.1), (0.4, 2.7))?;
+        let right = surf.integrate_2d((1.1, 1.8), (0.4, 2.7))?;
+        assert_close(total, left + right, 1e-11, "2-D integral additivity");
+
+        // 3-D volume spline: v(x, y, z) = 1 + x + 2*y + 3*z on [0, 1] x [0, 2] x [0, 3].
+        let gx = Array1::linspace(0.0_f64, 1.0, 4);
+        let gy = Array1::linspace(0.0_f64, 2.0, 5);
+        let gz = Array1::linspace(0.0_f64, 3.0, 4);
+        let v = Array3::from_shape_fn((gx.len(), gy.len(), gz.len()), |(i, j, k)| {
+            1.0 + gx[i] + 2.0 * gy[j] + 3.0 * gz[k]
+        });
+        let vol = GridCubicSmoothingSpline::new([&gx, &gy, &gz], &v)
+            .with_smooth(1.0)
+            .fit()?;
+
+        assert_close(
+            vol.eval_point_nd(&[0.4, 1.3, 2.2])?,
+            1.0 + 0.4 + 2.6 + 6.6,
+            1e-11,
+            "3-D eval_point_nd",
+        );
+        // ∫_0^1 ∫_0^2 ∫_0^3 (1 + x + 2y + 3z) dz dy dx = 6 * (1 + 0.5 + 2 + 4.5) = 48.
+        assert_close(
+            vol.integrate(&[(0.0, 1.0), (0.0, 2.0), (0.0, 3.0)])?,
+            48.0,
+            1e-11,
+            "3-D box integral",
+        );
+        // Antiderivative along Axis(2) evaluated at (0.4, 1.3, 2.0):
+        // ∫_0^2 (1 + 0.4 + 2.6 + 3z) dz = 4.0*2 + 1.5*4 = 14.0.
+        let fz = vol.antiderivative_axis(Axis(2))?;
+        assert_close(fz.eval_point_nd(&[0.4, 1.3, 2.0])?, 14.0, 1e-11, "3-D Fz");
+
+        // Validation error checks.
+        assert!(matches!(
+            surf.differentiate_axis_n(Axis(2), 1),
+            Err(SplineError::AxisOutOfBounds { axis: 2, ndim: 2 })
+        ));
+        assert!(matches!(
+            surf.antiderivative_axis(Axis(2)),
+            Err(SplineError::AxisOutOfBounds { axis: 2, ndim: 2 })
+        ));
+        assert!(matches!(
+            surf.eval_point_nd(&[1.0]),
+            Err(SplineError::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            surf.eval_point_nd(&[1.0, f64::NAN]),
+            Err(SplineError::NonFiniteInput { field: "xi" })
+        ));
+        assert!(matches!(
+            surf.integrate(&[(0.0, 1.0)]),
+            Err(SplineError::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            surf.integrate(&[(f64::NAN, 1.0), (0.0, 1.0)]),
+            Err(SplineError::NonFiniteInput { field: "a" })
+        ));
+        assert!(matches!(
+            surf.integrate(&[(0.0, 1.0), (0.0, f64::INFINITY)]),
+            Err(SplineError::NonFiniteInput { field: "b" })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sub_epsilon_spacing_reports_invalid_site_spacing() {
+        // Two sites strictly ordered in IEEE-754 but separated by <= eps * scale.
+        let x_near = [1.0_f64, 1.0 + f64::EPSILON, 2.0];
+        let y = [0.0_f64, 1.0, 2.0];
+        assert!(matches!(
+            CubicSmoothingSpline::new(&x_near, &y).build(),
+            Err(SplineError::InvalidSiteSpacing)
+        ));
+        // Even with sorting enabled, near-duplicates that aren't exact duplicates report
+        // InvalidSiteSpacing rather than NonMonotonicSites.
+        let x_unsorted = [2.0_f64, 1.0 + f64::EPSILON, 1.0];
+        assert!(matches!(
+            CubicSmoothingSpline::new(&x_unsorted, &y)
+                .with_sorting()
+                .build(),
+            Err(SplineError::InvalidSiteSpacing)
+        ));
     }
 }

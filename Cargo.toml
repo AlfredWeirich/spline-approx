@@ -12,6 +12,7 @@ description = "1-D and N-D natural cubic smoothing splines (curves & grids, PP-f
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/spline-approx"
+documentation = "https://docs.rs/spline-approx"
 keywords = ["spline", "smoothing-spline", "approximation", "interpolation", "least-squares"]
 categories = ["mathematics", "science"]
 
@@ -19,5 +20,5 @@ exclude = ["assets/*", "examples/*"]
 
 [dependencies]
 ndarray = "0.17"
-num-traits = "0.2.19"
+num-traits = "0.2"
 thiserror = "2.0"

@@ -86,8 +86,7 @@ impl<T: Real> NdSpline<T> {
 
         let pieces = breaks_view.len() - 1;
         let cols = coeffs.ncols();
-        #[allow(clippy::manual_is_multiple_of)]
-        if cols == 0 || cols % pieces != 0 {
+        if cols == 0 || !cols.is_multiple_of(pieces) {
             return Err(SplineError::InvalidCoefficients { cols, pieces });
         }
 
@@ -188,14 +187,8 @@ impl<T: Real> NdSpline<T> {
         if n == 0 {
             return self.clone();
         }
-        // A PP spline of order `k` is identically zero after `k` derivatives, so any larger
-        // `n` yields the same (zero) result and can be capped.
-        let steps = n.min(self.order.max(1));
-        let mut out = self.differentiate();
-        for _ in 1..steps {
-            out = out.differentiate();
-        }
-        out
+        let (_, dc) = differentiate_pp_matrix_n(self.order, self.pieces, self.coeffs.view(), n);
+        Self::from_parts_unchecked(self.breaks.clone(), dc)
     }
 
     /// Returns the antiderivative (indefinite integral) `F(x) = ∫_{breaks[0]}^{x} S(t) dt`.
@@ -240,9 +233,13 @@ impl<T: Real> NdSpline<T> {
     ///
     /// Returns an [`Array1<T>`] of length [`ndim`](Self::ndim). The bounds may lie outside the
     /// breakpoint range (the boundary pieces are extrapolated, consistent with
-    /// [`NdSpline::approximate`]) and `a > b` yields the negated integral. Internally the integral
-    /// is `F(b) - F(a)` with `F` = [`antiderivative`](Self::antiderivative); if you need many
-    /// integrals of the same spline, build `F` once and evaluate it repeatedly.
+    /// [`NdSpline::approximate`]) and `a > b` yields the negated integral.
+    ///
+    /// Integrates directly across only the pieces between `a` and `b` without allocating an
+    /// intermediate antiderivative spline, avoiding both heap overhead and cancellation from large
+    /// cumulative offsets far from `breaks[0]`. If you need many integrals over overlapping ranges
+    /// of the same spline, building [`antiderivative`](Self::antiderivative) once can still be
+    /// faster for repeated queries.
     ///
     /// # Errors
     /// Returns [`SplineError::NonFiniteInput`] if `a` or `b` is `NaN` or `±Inf`.
@@ -268,15 +265,18 @@ impl<T: Real> NdSpline<T> {
             return Err(SplineError::NonFiniteInput { field: "b" });
         }
 
-        let antiderivative = self.antiderivative();
-        let bounds = Array1::from_vec(vec![a, b]);
-        let values = antiderivative.approximate(&bounds);
-        Ok(Array1::from_shape_fn(self.ndim, |d| {
-            values[[d, 1]] - values[[d, 0]]
-        }))
+        Ok(integrate_pp_matrix(
+            self.breaks.view(),
+            self.order,
+            self.pieces,
+            self.coeffs.view(),
+            a,
+            b,
+        ))
     }
 
-    /// Computes the definite integral `∫_a^b S(x) dx` of a 1-D spline (`ndim == 1`) as a scalar.
+    /// Computes the definite integral `∫_a^b S(x) dx` of a 1-D spline (`ndim == 1`) as a scalar
+    /// with zero heap allocations.
     ///
     /// # Errors
     /// Returns [`SplineError::NotOneDimensional`] if `self.ndim() != 1`, or
@@ -285,10 +285,22 @@ impl<T: Real> NdSpline<T> {
         if self.ndim != 1 {
             return Err(SplineError::NotOneDimensional { ndim: self.ndim });
         }
-        self.integrate(a, b)?
-            .first()
-            .copied()
-            .ok_or(SplineError::NotOneDimensional { ndim: self.ndim })
+        if !a.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "a" });
+        }
+        if !b.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "b" });
+        }
+
+        Ok(integrate_pp_row(
+            self.breaks.view(),
+            self.order,
+            self.pieces,
+            self.coeffs.view(),
+            0,
+            a,
+            b,
+        ))
     }
 
     /// Returns the number of output value dimensions (`coeffs.nrows()`).
@@ -391,6 +403,101 @@ impl<T: Real> NdSpline<T> {
         Ok(values)
     }
 
+    /// Evaluates a 1-D spline (`ndim == 1`) at a single coordinate `x` with zero heap allocations.
+    ///
+    /// Prefer this over `eval_1d(&[x])?[0]` inside tight loops, root-finders, or non-linear
+    /// optimizers. Points outside `[breaks[0], breaks[pieces]]` are extrapolated using the
+    /// boundary piece.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`SplineError::NotOneDimensional`] if `self.ndim() != 1`,
+    /// - [`SplineError::NonFiniteInput`] if `x` is `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    /// ```
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let x = [0.0_f64, 1.0, 2.0, 3.0];
+    /// let y = [0.0_f64, 2.0, 4.0, 6.0];
+    /// let spline = CubicSmoothingSpline::new(&x, &y).with_smooth(1.0).fit()?;
+    ///
+    /// assert!((spline.eval_point(1.5)? - 3.0).abs() < 1e-12);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn eval_point(&self, x: T) -> Result<T> {
+        if self.ndim != 1 {
+            return Err(SplineError::NotOneDimensional { ndim: self.ndim });
+        }
+        if !x.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "xi" });
+        }
+        if self.pieces == 0 || self.order == 0 {
+            return Ok(T::zero());
+        }
+
+        let breaks = self.breaks.view();
+        let idx = find_piece(breaks, self.pieces, x);
+        let t = x - breaks[idx];
+        let mut acc = self.coeffs[[0, idx]];
+        for r in 1..self.order {
+            acc = MulAdd::mul_add(acc, t, self.coeffs[[0, r * self.pieces + idx]]);
+        }
+        Ok(acc)
+    }
+
+    /// Evaluates all `ndim` output dimensions at a single coordinate `x` directly into `out` with
+    /// zero heap allocations.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`SplineError::DimensionMismatch`] if `out.len() != self.ndim()`,
+    /// - [`SplineError::NonFiniteInput`] if `x` is `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    /// ```
+    /// use ndarray::array;
+    /// use spline_approx::CubicSmoothingSpline;
+    ///
+    /// let t = [0.0_f64, 1.0, 2.0, 3.0];
+    /// let xy = array![[0.0, 1.0, 2.0, 3.0], [1.0, 3.0, 5.0, 7.0]];
+    /// let spline = CubicSmoothingSpline::new(&t, &xy).with_smooth(1.0).fit()?;
+    ///
+    /// let mut buf = [0.0_f64; 2];
+    /// spline.eval_point_into(1.5, &mut buf)?;
+    /// assert!((buf[0] - 1.5).abs() < 1e-12);
+    /// assert!((buf[1] - 4.0).abs() < 1e-12);
+    /// # Ok::<(), spline_approx::SplineError>(())
+    /// ```
+    pub fn eval_point_into(&self, x: T, out: &mut [T]) -> Result<()> {
+        if out.len() != self.ndim {
+            return Err(SplineError::DimensionMismatch {
+                expected: self.ndim,
+                actual: out.len(),
+                context: "output slice vs spline ndim",
+            });
+        }
+        if !x.is_finite() {
+            return Err(SplineError::NonFiniteInput { field: "xi" });
+        }
+        if self.pieces == 0 || self.order == 0 {
+            out.fill(T::zero());
+            return Ok(());
+        }
+
+        let breaks = self.breaks.view();
+        let idx = find_piece(breaks, self.pieces, x);
+        let t = x - breaks[idx];
+        for (d, slot) in out.iter_mut().enumerate() {
+            let mut acc = self.coeffs[[d, idx]];
+            for r in 1..self.order {
+                acc = MulAdd::mul_add(acc, t, self.coeffs[[d, r * self.pieces + idx]]);
+            }
+            *slot = acc;
+        }
+        Ok(())
+    }
+
     /// Validated multi-dimensional evaluation at query coordinates `xi`.
     ///
     /// Rejects empty or non-finite `xi` with a structured [`SplineError`], then evaluates all
@@ -471,23 +578,43 @@ impl<T: Real> NdSpline<T> {
     }
 }
 
-/// Differentiates a 2-D PP coefficient matrix `(nrows, order * pieces)` along its polynomial
+/// Differentiates a 2-D PP coefficient matrix `(nrows, order * pieces)` once along its polynomial
 /// degree blocks, returning `(new_order, differentiated_coeffs)`.
 pub(crate) fn differentiate_pp_matrix<T: Real>(
     order: usize,
     pieces: usize,
     coeffs: ArrayView2<'_, T>,
 ) -> (usize, Array2<T>) {
+    differentiate_pp_matrix_n(order, pieces, coeffs, 1)
+}
+
+/// Differentiates a 2-D PP coefficient matrix `(nrows, order * pieces)` `n` times in a single
+/// allocation, returning `(new_order, differentiated_coeffs)`.
+///
+/// For `n >= order`, returns an order-`1` zero matrix `(nrows, pieces)`.
+pub(crate) fn differentiate_pp_matrix_n<T: Real>(
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+    n: usize,
+) -> (usize, Array2<T>) {
     let nrows = coeffs.nrows();
-    if order <= 1 {
+    if n == 0 {
+        return (order, coeffs.to_owned());
+    }
+    if n >= order {
         return (1, Array2::<T>::zeros((nrows, pieces)));
     }
 
-    let new_order = order - 1;
+    let new_order = order - n;
     let mut dc = Array2::<T>::zeros((nrows, new_order * pieces));
 
     for r in 0..new_order {
-        let factor = T::from_usize(new_order - r);
+        let deg = order - 1 - r;
+        let mut factor = T::one();
+        for k in 0..n {
+            factor *= T::from_usize(deg - k);
+        }
         let src = coeffs.slice(ndarray::s![.., r * pieces..(r + 1) * pieces]);
         let mut dst = dc.slice_mut(ndarray::s![.., r * pieces..(r + 1) * pieces]);
         for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -496,6 +623,126 @@ pub(crate) fn differentiate_pp_matrix<T: Real>(
     }
 
     (new_order, dc)
+}
+
+/// Evaluates the local antiderivative `∫_0^t p_{row, piece}(s) ds` without heap allocations.
+#[inline]
+fn eval_piece_antiderivative<T: Real>(
+    coeffs: ArrayView2<'_, T>,
+    order: usize,
+    pieces: usize,
+    row: usize,
+    piece: usize,
+    t: T,
+) -> T {
+    if order == 0 || t == T::zero() {
+        return T::zero();
+    }
+    let mut acc = coeffs[[row, piece]] / T::from_usize(order);
+    for r in 1..order {
+        let coeff = coeffs[[row, r * pieces + piece]] / T::from_usize(order - r);
+        acc = MulAdd::mul_add(acc, t, coeff);
+    }
+    acc * t
+}
+
+/// Integrates a single row of a 2-D PP coefficient matrix over `[a, b]` with zero heap
+/// allocations, extrapolating boundary pieces for out-of-range bounds.
+pub(crate) fn integrate_pp_row<T: Real>(
+    breaks: ArrayView1<'_, T>,
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+    row: usize,
+    a: T,
+    b: T,
+) -> T {
+    if a == b || pieces == 0 || order == 0 {
+        return T::zero();
+    }
+
+    let (lo, hi, negate) = if a <= b { (a, b, false) } else { (b, a, true) };
+    let idx_lo = find_piece(breaks, pieces, lo);
+    let idx_hi = find_piece(breaks, pieces, hi);
+
+    let sum = if idx_lo == idx_hi {
+        eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, hi - breaks[idx_lo])
+            - eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, lo - breaks[idx_lo])
+    } else {
+        let mut acc =
+            eval_piece_antiderivative(
+                coeffs,
+                order,
+                pieces,
+                row,
+                idx_lo,
+                breaks[idx_lo + 1] - breaks[idx_lo],
+            ) - eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, lo - breaks[idx_lo]);
+
+        for i in (idx_lo + 1)..idx_hi {
+            acc +=
+                eval_piece_antiderivative(coeffs, order, pieces, row, i, breaks[i + 1] - breaks[i]);
+        }
+
+        acc += eval_piece_antiderivative(coeffs, order, pieces, row, idx_hi, hi - breaks[idx_hi]);
+        acc
+    };
+
+    if negate { -sum } else { sum }
+}
+
+/// Integrates every row of a 2-D PP coefficient matrix `(nrows, order * pieces)` over `[a, b]`,
+/// returning a 1-D vector of length `nrows`.
+pub(crate) fn integrate_pp_matrix<T: Real>(
+    breaks: ArrayView1<'_, T>,
+    order: usize,
+    pieces: usize,
+    coeffs: ArrayView2<'_, T>,
+    a: T,
+    b: T,
+) -> Array1<T> {
+    let nrows = coeffs.nrows();
+    if a == b || pieces == 0 || order == 0 {
+        return Array1::<T>::zeros(nrows);
+    }
+
+    let (lo, hi, negate) = if a <= b { (a, b, false) } else { (b, a, true) };
+    let idx_lo = find_piece(breaks, pieces, lo);
+    let idx_hi = find_piece(breaks, pieces, hi);
+    let t_lo = lo - breaks[idx_lo];
+    let t_hi = hi - breaks[idx_hi];
+
+    Array1::from_shape_fn(nrows, |row| {
+        let sum = if idx_lo == idx_hi {
+            eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, t_hi)
+                - eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, t_lo)
+        } else {
+            let mut acc = eval_piece_antiderivative(
+                coeffs,
+                order,
+                pieces,
+                row,
+                idx_lo,
+                breaks[idx_lo + 1] - breaks[idx_lo],
+            ) - eval_piece_antiderivative(coeffs, order, pieces, row, idx_lo, t_lo);
+
+            for i in (idx_lo + 1)..idx_hi {
+                acc += eval_piece_antiderivative(
+                    coeffs,
+                    order,
+                    pieces,
+                    row,
+                    i,
+                    breaks[i + 1] - breaks[i],
+                );
+            }
+
+            acc += eval_piece_antiderivative(coeffs, order, pieces, row, idx_hi, t_hi);
+            acc
+        };
+
+        if negate { -sum } else { sum }
+    })
 }
 
 /// Integrates a 2-D PP coefficient matrix `(nrows, order * pieces)` piecewise, returning
@@ -621,7 +868,7 @@ pub(crate) fn validate_data_sites<T: Real>(x: ArrayView1<'_, T>) -> Result<()> {
         let dx = e2 - e1;
         let scale = e1.abs().max(e2.abs());
         if scale > T::zero() && dx <= T::epsilon() * scale {
-            return Err(SplineError::NonMonotonicSites);
+            return Err(SplineError::InvalidSiteSpacing);
         }
 
         let odx = T::one() / dx;

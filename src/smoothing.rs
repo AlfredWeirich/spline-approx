@@ -266,6 +266,17 @@ where
         self.try_spline()?.eval_1d(xi)
     }
 
+    /// Evaluates a built 1-D spline (`ndim == 1`) at a single coordinate `x` with zero heap
+    /// allocations.
+    ///
+    /// # Errors
+    /// Returns [`SplineError::NotBuilt`] if [`build`](Self::build) has not been called yet,
+    /// [`SplineError::NotOneDimensional`] if the fitted spline has `ndim != 1`, or
+    /// [`SplineError::NonFiniteInput`] if `x` is `NaN` or `±Inf`.
+    pub fn eval_point(&self, x: T) -> Result<T> {
+        self.try_spline()?.eval_point(x)
+    }
+
     /// Borrows the fitted [`NdSpline`], or returns `None` if [`build`](Self::build) has not been called.
     #[must_use]
     pub fn spline(&self) -> Option<&NdSpline<T>> {
